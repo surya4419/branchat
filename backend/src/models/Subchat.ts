@@ -8,7 +8,9 @@ export interface ISubchat extends Document {
   userId: mongoose.Types.ObjectId | string;
   title: string;
   status: SubchatStatus;
-  contextMessage?: string; // The message that triggered the subchat
+  contextMessage?: string; // Text selected in the parent message that triggered the subchat
+  parentMessageId?: mongoose.Types.ObjectId; // Message in the parent conversation the subchat branched from
+  contextSaved: boolean; // True when merged with context saved to the parent conversation
   summary?: string; // Generated summary when resolved
   includeInMemory: boolean;
   autoSend: boolean;
@@ -70,6 +72,15 @@ const subchatSchema = new Schema<ISubchat>({
     maxlength: 10000,
   },
   
+  parentMessageId: {
+    type: Schema.Types.ObjectId,
+    ref: 'Message',
+    index: true,
+  },
+  contextSaved: {
+    type: Boolean,
+    default: false,
+  },
   summary: {
     type: String,
     trim: true,

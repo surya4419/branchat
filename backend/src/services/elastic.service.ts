@@ -8,6 +8,8 @@ export interface MemoryDocument {
   conversationId: string;
   subchatId: string;
   userId: string;
+  actions?: string[];
+  artifacts?: string[];
   embedding?: number[];
   createdAt: Date;
   mergedAt: Date;
@@ -20,12 +22,17 @@ export interface SearchResult {
 }
 
 export class ElasticService {
-  private client: Client;
-  private indexName = 'subchat-memories';
+  private client: Client | null = null;
+  private indexName = config.elastic.index;
   private isConnected = false;
   private hasVectorSupport = false;
 
   constructor() {
+    // Elasticsearch is optional: without ELASTIC_URL no client is created.
+    if (!config.elastic.url) {
+      return;
+    }
+
     // Initialize Elasticsearch client
     const clientConfig: any = {
       node: config.elastic.url,
@@ -46,13 +53,23 @@ export class ElasticService {
     this.client = new Client(clientConfig);
   }
 
+  private get es(): Client {
+    if (!this.client) {
+      throw new Error('Elasticsearch client is not configured');
+    }
+    return this.client;
+  }
+
   /**
    * Initialize connection and ensure index exists
    */
   async initialize(): Promise<void> {
+    if (!this.client) {
+      throw new Error('Elasticsearch is not configured (ELASTIC_URL is not set)');
+    }
     try {
       // Test connection
-      await this.client.ping();
+      await this.es.ping();
       this.isConnected = true;
       logger.info('Connected to Elasticsearch');
 
@@ -75,7 +92,7 @@ export class ElasticService {
    */
   private async checkVectorSupport(): Promise<void> {
     try {
-      const info = await this.client.info();
+      const info = await this.es.info();
       const version = info.version?.number;
       
       if (version) {
@@ -96,7 +113,7 @@ export class ElasticService {
    */
   async ensureIndex(): Promise<void> {
     try {
-      const indexExists = await this.client.indices.exists({
+      const indexExists = await this.es.indices.exists({
         index: this.indexName,
       });
 
@@ -125,6 +142,12 @@ export class ElasticService {
         keywords: {
           type: 'keyword',
         },
+        actions: {
+          type: 'text',
+        },
+        artifacts: {
+          type: 'text',
+        },
         conversationId: {
           type: 'keyword',
         },
@@ -147,13 +170,13 @@ export class ElasticService {
     if (this.hasVectorSupport) {
       mapping.properties.embedding = {
         type: 'dense_vector',
-        dims: 768, // Gemini embedding dimension
+        dims: config.gemini.embeddingDimensions,
         index: true,
         similarity: 'cosine',
       };
     }
 
-    await this.client.indices.create({
+    await this.es.indices.create({
       index: this.indexName,
       body: {
         mappings: mapping,
@@ -188,7 +211,7 @@ export class ElasticService {
     }
 
     try {
-      const health = await this.client.cluster.health({
+      const health = await this.es.cluster.health({
         index: this.indexName,
       });
       return health;
@@ -222,7 +245,7 @@ export class ElasticService {
         body.embedding = embedding;
       }
 
-      await this.client.index({
+      await this.es.index({
         index: this.indexName,
         id: subchatId,
         body,
@@ -278,7 +301,7 @@ export class ElasticService {
                 },
                 {
                   script_score: {
-                    query: { match_all: {} },
+                    query: { bool: { filter: [{ exists: { field: 'embedding' } }] } },
                     script: {
                       source: "cosineSimilarity(params.query_vector, 'embedding') + 1.0",
                       params: {
@@ -331,7 +354,7 @@ export class ElasticService {
         }
       }
 
-      const response = await this.client.search({
+      const response = await this.es.search({
         index: this.indexName,
         body: searchBody,
       });
@@ -369,7 +392,7 @@ export class ElasticService {
     }
 
     try {
-      await this.client.delete({
+      await this.es.delete({
         index: this.indexName,
         id: subchatId,
       });
@@ -431,7 +454,7 @@ export class ElasticService {
 
       // If maxEntries is specified, first get the oldest entries
       if (maxEntries) {
-        const searchResponse = await this.client.search({
+        const searchResponse = await this.es.search({
           index: this.indexName,
           body: {
             query: deleteQuery,
@@ -445,7 +468,7 @@ export class ElasticService {
         if (searchResponse.hits.hits.length > 0) {
           const idsToDelete = searchResponse.hits.hits.map((hit: any) => hit._id);
           
-          const deleteResponse = await this.client.deleteByQuery({
+          const deleteResponse = await this.es.deleteByQuery({
             index: this.indexName,
             body: {
               query: {
@@ -465,7 +488,7 @@ export class ElasticService {
         }
       } else {
         // Delete by query
-        const deleteResponse = await this.client.deleteByQuery({
+        const deleteResponse = await this.es.deleteByQuery({
           index: this.indexName,
           body: {
             query: deleteQuery,
@@ -505,7 +528,7 @@ export class ElasticService {
     }
 
     try {
-      const response = await this.client.search({
+      const response = await this.es.search({
         index: this.indexName,
         body: {
           query: {

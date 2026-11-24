@@ -1,35 +1,10 @@
-import { useState, useEffect } from 'react';
 import { AuthProvider, useAuth } from './contexts/AuthContext';
 import { ThemeProvider } from './contexts/ThemeContext';
 import { BranChatLayout } from './components/Layout/BranChatLayout';
 import { Toast } from './components/Toast';
 
 function AppContent() {
-  const { user, loading } = useAuth();
-  const [currentConversationId, setCurrentConversationId] = useState<string | undefined>();
-  const [refreshKey, setRefreshKey] = useState(0);
-
-  // Reset conversation state and refresh when user changes (login/logout)
-  useEffect(() => {
-    if (user) {
-      console.log('👤 User logged in/changed, refreshing conversations for:', user.id);
-      // Clear current conversation when user changes
-      setCurrentConversationId(undefined);
-      // Trigger refresh to load conversations for the new user
-      setRefreshKey(prev => prev + 1);
-    }
-  }, [user?.id]); // Detect user login or user change
-
-  // Handle logout specifically
-  useEffect(() => {
-    if (!loading && !user) {
-      console.log('👤 User logged out, clearing conversation state');
-      // Clear conversation state on logout
-      setCurrentConversationId(undefined);
-      // Trigger refresh to clear conversations
-      setRefreshKey(prev => prev + 1);
-    }
-  }, [user, loading]); // Detect user logout
+  const { loading } = useAuth();
 
   if (loading) {
     return (
@@ -41,21 +16,13 @@ function AppContent() {
 
   return (
     <>
-      <BranChatLayout
-        currentConversationId={currentConversationId}
-        onConversationChange={(id) => {
-          console.log('🎯 App: Setting conversation ID:', id);
-          setCurrentConversationId(id);
-          setRefreshKey(prev => prev + 1);
-        }}
-        refreshKey={refreshKey}
-      />
+      <BranChatLayout />
       <Toast />
     </>
   );
 }
 
-function App() {
+export default function App() {
   return (
     <ThemeProvider>
       <AuthProvider>
@@ -64,5 +31,3 @@ function App() {
     </ThemeProvider>
   );
 }
-
-export default App;

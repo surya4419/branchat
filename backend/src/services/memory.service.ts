@@ -1,12 +1,16 @@
-import { elasticService, MemoryDocument, SearchResult } from './elastic.service';
+import mongoose from 'mongoose';
+import { Summary } from '../models/Summary';
+import { elasticService, MemoryDocument } from './elastic.service';
 import { llmService } from './llm.service';
 import { logger } from '../utils/logger';
 import { config } from '../config/environment';
+import { cosineSimilarity, tokenize } from '../utils/text';
 
 export interface MemoryEntry {
   subchatId: string;
   conversationId: string;
   userId: string;
+  title: string;
   summary: string;
   keywords: string[];
   actions: string[];
@@ -24,6 +28,8 @@ export interface MemorySearchOptions {
 
 export interface MemorySearchResult {
   subchatId: string;
+  conversationId?: string;
+  title?: string;
   score: number;
   summary: string;
   keywords: string[];
@@ -32,69 +38,80 @@ export interface MemorySearchResult {
   createdAt: Date;
 }
 
+const isObjectId = (id: string) => mongoose.Types.ObjectId.isValid(id);
+
+/**
+ * Long-term memory built from merged sub-chat summaries.
+ *
+ * MongoDB is the source of truth and is always available. When Elasticsearch
+ * is configured and reachable it is used as the search engine; otherwise
+ * search runs against MongoDB (embedding cosine similarity, with keyword
+ * matching as a fallback).
+ */
 export class MemoryService {
-  /**
-   * Store a memory entry with optional embedding generation
-   */
+  /** Store (or update) the memory for a merged sub-chat. */
   async storeMemory(entry: MemoryEntry): Promise<void> {
+    if (!isObjectId(entry.userId)) {
+      // Guests have no persistent identity, so there is nothing to remember across sessions.
+      logger.debug('Skipping memory storage for non-persistent user', { userId: entry.userId });
+      return;
+    }
+
+    let embedding: number[] | undefined;
     try {
-      logger.info('Storing memory entry', {
-        subchatId: entry.subchatId,
-        userId: entry.userId,
-        summaryLength: entry.summary.length,
-      });
-
-      // Prepare document for Elasticsearch
-      const document: Omit<MemoryDocument, 'embedding'> = {
-        summary: entry.summary,
-        keywords: entry.keywords,
-        conversationId: entry.conversationId,
-        subchatId: entry.subchatId,
-        userId: entry.userId,
-        createdAt: entry.createdAt,
-        mergedAt: entry.mergedAt,
-      };
-
-      let embedding: number[] | undefined;
-
-      // Generate embedding if Elasticsearch supports vectors
-      if (elasticService.supportsVectorSearch()) {
-        try {
-          // Create embedding from summary and keywords
-          const textForEmbedding = `${entry.summary} ${entry.keywords.join(' ')}`;
-          embedding = await llmService.createEmbedding(textForEmbedding);
-          
-          logger.info('Generated embedding for memory', {
-            subchatId: entry.subchatId,
-            embeddingDimensions: embedding.length,
-          });
-        } catch (embeddingError) {
-          logger.warn('Failed to generate embedding, storing without vector search capability', {
-            subchatId: entry.subchatId,
-            error: embeddingError,
-          });
-        }
-      }
-
-      // Store in Elasticsearch
-      await elasticService.upsertSummary(entry.subchatId, document, embedding);
-
-      logger.info('Memory stored successfully', {
-        subchatId: entry.subchatId,
-        hasEmbedding: !!embedding,
-      });
+      embedding = await llmService.createEmbedding(
+        `${entry.title}\n${entry.summary}\n${entry.keywords.join(' ')}\n${entry.artifacts.join(' ')}`
+      );
     } catch (error) {
-      logger.error('Failed to store memory', {
+      logger.warn('Could not embed memory, it will be searchable by keyword only', {
         subchatId: entry.subchatId,
         error,
       });
-      throw error;
     }
+
+    await Summary.findOneAndUpdate(
+      { subchatId: entry.subchatId },
+      {
+        $set: {
+          userId: entry.userId,
+          conversationId: entry.conversationId,
+          title: entry.title.slice(0, 200),
+          content: entry.summary.slice(0, 5000),
+          keywords: entry.keywords.map((k) => k.slice(0, 50)),
+          actions: entry.actions,
+          artifacts: entry.artifacts,
+          ...(embedding ? { embedding } : {}),
+        },
+      },
+      { upsert: true, new: true, setDefaultsOnInsert: true }
+    );
+
+    if (elasticService.isAvailable()) {
+      try {
+        const document: Omit<MemoryDocument, 'embedding'> = {
+          summary: entry.summary,
+          keywords: entry.keywords,
+          actions: entry.actions,
+          artifacts: entry.artifacts,
+          conversationId: entry.conversationId,
+          subchatId: entry.subchatId,
+          userId: entry.userId,
+          createdAt: entry.createdAt,
+          mergedAt: entry.mergedAt,
+        };
+        await elasticService.upsertSummary(entry.subchatId, document, embedding);
+      } catch (error) {
+        logger.warn('Elasticsearch indexing failed, memory is still stored in MongoDB', {
+          subchatId: entry.subchatId,
+          error,
+        });
+      }
+    }
+
+    logger.info('Memory stored', { subchatId: entry.subchatId, hasEmbedding: !!embedding });
   }
 
-  /**
-   * Search memories using semantic or text search
-   */
+  /** Find memories relevant to a query. Never throws: failures return no results. */
   async searchMemories(
     query: string,
     userId: string,
@@ -107,129 +124,207 @@ export class MemoryService {
       useEmbeddings = true,
     } = options;
 
+    if (!isObjectId(userId) || !query.trim()) return [];
+
     try {
-      logger.info('Searching memories', {
-        query: query.substring(0, 100),
-        userId,
-        topK,
-        useEmbeddings,
-      });
-
-      let embedding: number[] | undefined;
-
-      // Generate query embedding if vector search is available and requested
-      if (useEmbeddings && elasticService.supportsVectorSearch()) {
+      let queryEmbedding: number[] | undefined;
+      if (useEmbeddings) {
         try {
-          embedding = await llmService.createEmbedding(query);
-          logger.info('Generated query embedding for search', {
-            embeddingDimensions: embedding.length,
-          });
-        } catch (embeddingError) {
-          logger.warn('Failed to generate query embedding, falling back to text search', {
-            error: embeddingError,
-          });
+          queryEmbedding = await llmService.createEmbedding(query);
+        } catch (error) {
+          logger.warn('Query embedding failed, falling back to keyword search', { error });
         }
       }
 
-      // Search in Elasticsearch
-      const searchResults = await elasticService.search(query, userId, {
+      if (elasticService.isAvailable()) {
+        const hits = await elasticService.search(query, userId, {
+          topK,
+          embedding: queryEmbedding,
+          similarityThreshold,
+          conversationId: excludeConversationId,
+        });
+        if (hits.length > 0) {
+          return hits.map((hit) => ({
+            subchatId: hit.id,
+            conversationId: hit.document.conversationId,
+            score: hit.score,
+            summary: hit.document.summary,
+            keywords: hit.document.keywords ?? [],
+            actions: hit.document.actions ?? [],
+            artifacts: hit.document.artifacts ?? [],
+            createdAt: hit.document.createdAt,
+          }));
+        }
+        // Fall through to MongoDB so memories saved while Elasticsearch was down are still found.
+      }
+
+      return await this.searchMongo(query, userId, {
         topK,
-        embedding,
         similarityThreshold,
-        conversationId: excludeConversationId,
+        excludeConversationId,
+        queryEmbedding,
       });
-
-      // Transform results
-      const memories: MemorySearchResult[] = searchResults.map(result => ({
-        subchatId: result.id,
-        score: result.score,
-        summary: result.document.summary,
-        keywords: result.document.keywords,
-        actions: [], // These would need to be stored separately or extracted from summary
-        artifacts: [], // These would need to be stored separately or extracted from summary
-        createdAt: result.document.createdAt,
-      }));
-
-      logger.info('Memory search completed', {
-        query: query.substring(0, 100),
-        userId,
-        resultsCount: memories.length,
-        searchType: embedding ? 'vector' : 'text',
-      });
-
-      return memories;
     } catch (error) {
-      logger.error('Memory search failed', {
-        query: query.substring(0, 100),
-        userId,
-        error,
-      });
-      
-      // Return empty results for graceful degradation
+      logger.error('Memory search failed', { userId, error });
       return [];
     }
   }
 
-  /**
-   * Get relevant memories for starting a new conversation
-   */
-  async getRelevantMemories(
+  private async searchMongo(
     query: string,
     userId: string,
-    excludeConversationId?: string
-  ): Promise<MemorySearchResult[]> {
-    return this.searchMemories(query, userId, {
-      topK: config.memory.topK,
-      excludeConversationId,
-      useEmbeddings: true,
-    });
-  }
-
-  /**
-   * Delete a memory entry
-   */
-  async deleteMemory(subchatId: string): Promise<void> {
-    try {
-      await elasticService.deleteMemory(subchatId);
-      logger.info('Memory deleted successfully', { subchatId });
-    } catch (error) {
-      logger.error('Failed to delete memory', { subchatId, error });
-      throw error;
+    opts: {
+      topK: number;
+      similarityThreshold: number;
+      excludeConversationId?: string;
+      queryEmbedding?: number[];
     }
+  ): Promise<MemorySearchResult[]> {
+    const filter: Record<string, unknown> = { userId: new mongoose.Types.ObjectId(userId) };
+    if (opts.excludeConversationId && isObjectId(opts.excludeConversationId)) {
+      filter.conversationId = { $ne: new mongoose.Types.ObjectId(opts.excludeConversationId) };
+    }
+
+    const docs = await Summary.find(filter).select('+embedding').sort({ createdAt: -1 }).limit(300).lean();
+    const queryTerms = new Set(tokenize(query));
+
+    const scored = docs
+      .map((doc) => {
+        let score = 0;
+        if (opts.queryEmbedding && doc.embedding && doc.embedding.length > 0) {
+          const similarity = cosineSimilarity(opts.queryEmbedding, doc.embedding);
+          if (similarity >= opts.similarityThreshold) score = similarity;
+        }
+        if (score === 0 && queryTerms.size > 0) {
+          const haystack = new Set(
+            tokenize(`${doc.title} ${doc.content} ${(doc.keywords ?? []).join(' ')}`)
+          );
+          let overlap = 0;
+          queryTerms.forEach((term) => {
+            if (haystack.has(term)) overlap++;
+          });
+          // Require at least two matching terms, or full coverage of a very short query.
+          if (overlap >= 2 || (queryTerms.size === 1 && overlap === 1)) {
+            score = Math.min(0.59, overlap / queryTerms.size);
+          }
+        }
+        return { doc, score };
+      })
+      .filter((item) => item.score > 0)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, opts.topK);
+
+    return scored.map(({ doc, score }) => ({
+      subchatId: doc.subchatId.toString(),
+      conversationId: doc.conversationId.toString(),
+      title: doc.title,
+      score,
+      summary: doc.content,
+      keywords: doc.keywords ?? [],
+      actions: doc.actions ?? [],
+      artifacts: doc.artifacts ?? [],
+      createdAt: doc.createdAt,
+    }));
   }
 
-  /**
-   * Clean up old memories for a user
-   */
+  /** Paginated list of a user's memories (newest first). */
+  async listMemories(
+    userId: string,
+    page = 1,
+    limit = 20
+  ): Promise<{ items: MemorySearchResult[]; total: number }> {
+    if (!isObjectId(userId)) return { items: [], total: 0 };
+    const filter = { userId: new mongoose.Types.ObjectId(userId) };
+    const [docs, total] = await Promise.all([
+      Summary.find(filter)
+        .sort({ createdAt: -1 })
+        .skip((page - 1) * limit)
+        .limit(limit)
+        .lean(),
+      Summary.countDocuments(filter),
+    ]);
+    return {
+      total,
+      items: docs.map((doc) => ({
+        subchatId: doc.subchatId.toString(),
+        conversationId: doc.conversationId.toString(),
+        title: doc.title,
+        score: 1,
+        summary: doc.content,
+        keywords: doc.keywords ?? [],
+        actions: doc.actions ?? [],
+        artifacts: doc.artifacts ?? [],
+        createdAt: doc.createdAt,
+      })),
+    };
+  }
+
+  /** Delete a memory. Returns false when the user has no such memory. */
+  async deleteMemory(userId: string, subchatId: string): Promise<boolean> {
+    if (!isObjectId(userId) || !isObjectId(subchatId)) return false;
+    const result = await Summary.deleteOne({
+      subchatId,
+      userId: new mongoose.Types.ObjectId(userId),
+    });
+    if (result.deletedCount === 0) return false;
+
+    if (elasticService.isAvailable()) {
+      try {
+        await elasticService.deleteMemory(subchatId);
+      } catch (error) {
+        logger.warn('Failed to delete memory from Elasticsearch', { subchatId, error });
+      }
+    }
+    return true;
+  }
+
+  /** Remove every memory belonging to a user (used on account deletion). */
+  async deleteAllForUser(userId: string): Promise<number> {
+    if (!isObjectId(userId)) return 0;
+    const result = await Summary.deleteMany({ userId: new mongoose.Types.ObjectId(userId) });
+    if (elasticService.isAvailable()) {
+      try {
+        await elasticService.cleanupMemories({ userId });
+      } catch (error) {
+        logger.warn('Failed to purge user memories from Elasticsearch', { userId, error });
+      }
+    }
+    return result.deletedCount ?? 0;
+  }
+
+  /** Clean up old memories for a user. */
   async cleanupUserMemories(
     userId: string,
-    options: {
-      olderThanDays?: number;
-      maxEntries?: number;
-    } = {}
+    options: { olderThanDays?: number; maxEntries?: number } = {}
   ): Promise<{ deleted: number }> {
-    try {
-      const result = await elasticService.cleanupMemories({
-        userId,
-        ...options,
-      });
+    if (!isObjectId(userId)) return { deleted: 0 };
+    const userObjectId = new mongoose.Types.ObjectId(userId);
+    let deleted = 0;
 
-      logger.info('User memory cleanup completed', {
-        userId,
-        deleted: result.deleted,
-        ...options,
-      });
-
-      return result;
-    } catch (error) {
-      logger.error('Failed to cleanup user memories', { userId, error });
-      throw error;
+    if (options.olderThanDays) {
+      const cutoff = new Date(Date.now() - options.olderThanDays * 24 * 60 * 60 * 1000);
+      const old = await Summary.find({ userId: userObjectId, createdAt: { $lt: cutoff } })
+        .select('subchatId')
+        .lean();
+      for (const doc of old) {
+        if (await this.deleteMemory(userId, doc.subchatId.toString())) deleted++;
+      }
     }
+
+    if (options.maxEntries) {
+      const excess = await Summary.find({ userId: userObjectId })
+        .sort({ createdAt: -1 })
+        .skip(options.maxEntries)
+        .select('subchatId')
+        .lean();
+      for (const doc of excess) {
+        if (await this.deleteMemory(userId, doc.subchatId.toString())) deleted++;
+      }
+    }
+
+    return { deleted };
   }
 
-  /**
-   * Get memory statistics for a user
-   */
   async getUserMemoryStats(userId: string): Promise<{
     totalMemories: number;
     oldestMemory?: Date;
@@ -238,55 +333,53 @@ export class MemoryService {
     isElasticAvailable: boolean;
     hasVectorSupport: boolean;
   }> {
-    try {
-      const stats = await elasticService.getMemoryStats(userId);
-      
-      return {
-        ...stats,
-        isElasticAvailable: elasticService.isAvailable(),
-        hasVectorSupport: elasticService.supportsVectorSearch(),
-      };
-    } catch (error) {
-      logger.error('Failed to get user memory stats', { userId, error });
-      
-      return {
-        totalMemories: 0,
-        averageKeywords: 0,
-        isElasticAvailable: false,
-        hasVectorSupport: false,
-      };
+    const base = {
+      isElasticAvailable: elasticService.isAvailable(),
+      hasVectorSupport: elasticService.supportsVectorSearch(),
+    };
+    if (!isObjectId(userId)) {
+      return { totalMemories: 0, averageKeywords: 0, ...base };
     }
+    const docs = await Summary.find({ userId: new mongoose.Types.ObjectId(userId) })
+      .select('keywords createdAt')
+      .sort({ createdAt: 1 })
+      .lean();
+    const totalKeywords = docs.reduce((sum, d) => sum + (d.keywords?.length ?? 0), 0);
+    return {
+      totalMemories: docs.length,
+      oldestMemory: docs[0]?.createdAt,
+      newestMemory: docs[docs.length - 1]?.createdAt,
+      averageKeywords: docs.length ? Math.round(totalKeywords / docs.length) : 0,
+      ...base,
+    };
   }
 
-  /**
-   * Check if memory service is available
-   */
+  /** Memory is always available because MongoDB is the source of truth. */
   isAvailable(): boolean {
+    return true;
+  }
+
+  isElasticAvailable(): boolean {
     return elasticService.isAvailable();
   }
 
-  /**
-   * Check if vector search is supported
-   */
   supportsVectorSearch(): boolean {
-    return elasticService.supportsVectorSearch();
+    return true;
   }
 
-  /**
-   * Initialize the memory service
-   */
+  /** Connect the optional Elasticsearch index. Failure is non-fatal. */
   async initialize(): Promise<void> {
+    if (!config.elastic.url) {
+      logger.info('Elasticsearch not configured, memory will use MongoDB search');
+      return;
+    }
     try {
       await elasticService.initialize();
-      logger.info('Memory service initialized successfully');
+      logger.info('Memory service connected to Elasticsearch');
     } catch (error) {
-      logger.warn('Memory service initialization failed, memory features will be disabled', {
-        error,
-      });
-      // Don't throw - allow graceful degradation
+      logger.warn('Elasticsearch unavailable, memory will use MongoDB search', { error });
     }
   }
 }
 
-// Export singleton instance
 export const memoryService = new MemoryService();

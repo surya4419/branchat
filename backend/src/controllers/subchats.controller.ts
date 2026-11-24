@@ -1,751 +1,298 @@
 import { Request, Response } from 'express';
-import { Subchat } from '../models/Subchat';
+import mongoose from 'mongoose';
+import { Subchat, ISubchat } from '../models/Subchat';
 import { SubchatMessage } from '../models/SubchatMessage';
-import { Conversation } from '../models/Conversation';
 import { Message } from '../models/Message';
 import { llmService } from '../services/llm.service';
-import { streamingService } from '../services/streaming.service';
+import { contextService } from '../services/context.service';
+import { memoryService } from '../services/memory.service';
+import { findOwnedConversation } from '../services/conversation.service';
 import { logger } from '../utils/logger';
-import { ApiResponse, PaginatedResponse, LLMMessage } from '../types';
-import mongoose from 'mongoose';
-import { v4 as uuidv4 } from 'uuid';
+import { fail, ok } from '../utils/http';
+import { openSSE } from '../utils/sse';
+import { toUserQueryId } from '../utils/ids';
+import { resolveScope } from '../utils/scope';
+import { truncate } from '../utils/text';
+import { LLMMessage } from '../types';
+
+export function toSubchatDto(subchat: ISubchat) {
+  return {
+    id: subchat.id,
+    conversationId: subchat.conversationId.toString(),
+    parentMessageId: subchat.parentMessageId?.toString() ?? null,
+    selectedText: subchat.contextMessage ?? '',
+    title: subchat.title,
+    status: subchat.status,
+    summary: subchat.summary ?? '',
+    contextSaved: subchat.contextSaved,
+    messageCount: subchat.messageCount,
+    createdAt: subchat.createdAt,
+    resolvedAt: subchat.resolvedAt ?? null,
+  };
+}
+
+function toSubchatMessageDto(msg: any) {
+  return {
+    id: msg.id ?? msg._id?.toString(),
+    role: msg.role,
+    content: msg.content,
+    createdAt: msg.createdAt,
+  };
+}
+
+/** Find a sub-chat owned by the user, or null. */
+export async function findOwnedSubchat(subchatId: string, userId: string): Promise<ISubchat | null> {
+  if (!mongoose.Types.ObjectId.isValid(subchatId)) return null;
+  return Subchat.findOne({ _id: subchatId, userId: toUserQueryId(userId) });
+}
 
 export class SubchatsController {
   /**
-   * Create a new sub-chat with context seeding
    * POST /api/subchats
+   * Body: { conversationId, parentMessageId?, contextMessage? (the selected text), title? }
    */
   async createSubchat(req: Request, res: Response): Promise<void> {
     try {
-      const { conversationId, parentMessageId, contextMessage, title, includeInMemory = true, autoSend = false } = req.body;
-      const userId = req.user?.userId;
+      const userId = req.user!.userId as string;
+      const { conversationId, parentMessageId, contextMessage, title } = req.body;
 
-      if (!userId) {
-        res.status(401).json({
-          success: false,
-          error: {
-            code: 'AUTHENTICATION_REQUIRED',
-            message: 'User authentication is required',
-            timestamp: new Date().toISOString(),
-          },
-        } as ApiResponse);
-        return;
-      }
-
-      // Validate required fields
-      if (!conversationId || !mongoose.Types.ObjectId.isValid(conversationId)) {
-        res.status(400).json({
-          success: false,
-          error: {
-            code: 'INVALID_CONVERSATION_ID',
-            message: 'Valid conversation ID is required',
-            timestamp: new Date().toISOString(),
-          },
-        } as ApiResponse);
-        return;
-      }
-
-      // Verify conversation exists and user has access
-      const conversation = await Conversation.findOne({
-        _id: conversationId,
-        userId: userId === 'guest' ? 'guest' : new mongoose.Types.ObjectId(userId),
-      });
-
+      const conversation = await findOwnedConversation(conversationId, userId);
       if (!conversation) {
-        res.status(404).json({
-          success: false,
-          error: {
-            code: 'CONVERSATION_NOT_FOUND',
-            message: 'Conversation not found or access denied',
-            timestamp: new Date().toISOString(),
-          },
-        } as ApiResponse);
+        fail(res, 404, 'CONVERSATION_NOT_FOUND', 'Conversation not found or access denied');
         return;
       }
 
-      // Validate parent message if provided
-      let parentMessage = null;
+      let parentId: mongoose.Types.ObjectId | undefined;
+      let parentPreview = '';
+      const selectedText: string | undefined = typeof contextMessage === 'string' ? contextMessage : undefined;
       if (parentMessageId) {
-        if (!mongoose.Types.ObjectId.isValid(parentMessageId)) {
-          res.status(400).json({
-            success: false,
-            error: {
-              code: 'INVALID_PARENT_MESSAGE_ID',
-              message: 'Invalid parent message ID format',
-              timestamp: new Date().toISOString(),
-            },
-          } as ApiResponse);
+        const parent = await Message.findOne({ _id: parentMessageId, conversationId: conversation._id });
+        if (!parent) {
+          fail(res, 404, 'PARENT_MESSAGE_NOT_FOUND', 'Parent message not found in this conversation');
           return;
         }
-
-        parentMessage = await Message.findOne({
-          _id: parentMessageId,
-          conversationId: new mongoose.Types.ObjectId(conversationId),
-        });
-
-        if (!parentMessage) {
-          res.status(404).json({
-            success: false,
-            error: {
-              code: 'PARENT_MESSAGE_NOT_FOUND',
-              message: 'Parent message not found in the specified conversation',
-              timestamp: new Date().toISOString(),
-            },
-          } as ApiResponse);
-          return;
-        }
+        parentId = parent._id;
+        parentPreview = parent.content;
       }
 
-      // Create new subchat
-      const subchat = new Subchat({
-        conversationId: new mongoose.Types.ObjectId(conversationId),
-        userId: userId === 'guest' ? 'guest' : new mongoose.Types.ObjectId(userId),
-        title: title || 'New Sub-chat',
-        contextMessage: contextMessage || parentMessage?.content || '',
-        includeInMemory: Boolean(includeInMemory),
-        autoSend: Boolean(autoSend),
+      // Branching from a whole message (no selection) uses the start of that message as the topic.
+      const topic = (selectedText || parentPreview).replace(/\s+/g, ' ').trim();
+      const subchat = await Subchat.create({
+        conversationId: conversation._id,
+        userId: toUserQueryId(userId),
+        parentMessageId: parentId,
+        contextMessage: selectedText,
+        title: title || (topic ? truncate(topic, 50) : 'New Sub-chat'),
         status: 'active',
       });
 
-      await subchat.save();
-
-      // Seed with context if provided
-      if (contextMessage || parentMessage) {
-        const seedContent = contextMessage || parentMessage?.content || '';
-        
-        // Create system message with context
-        const systemMessage = new SubchatMessage({
-          subchatId: subchat._id,
-          role: 'system',
-          content: `Context from parent conversation: ${seedContent}`,
-        });
-
-        await systemMessage.save();
-        await subchat.incrementMessageCount();
-
-        // Generate title from context if not provided
-        if (!title) {
-          await subchat.generateTitle(seedContent);
-        }
-      }
-
-      logger.info('Subchat created', {
-        subchatId: subchat.id,
-        conversationId,
-        userId,
-        hasContext: !!(contextMessage || parentMessage),
-        includeInMemory,
-        autoSend,
-      });
-
-      res.status(201).json({
-        success: true,
-        data: {
-          id: subchat.id,
-          conversationId: subchat.conversationId,
-          title: subchat.title,
-          status: subchat.status,
-          contextMessage: subchat.contextMessage,
-          includeInMemory: subchat.includeInMemory,
-          autoSend: subchat.autoSend,
-          messageCount: subchat.messageCount,
-          createdAt: subchat.createdAt,
-          updatedAt: subchat.updatedAt,
-        },
-      } as ApiResponse);
+      ok(res, toSubchatDto(subchat), 201);
     } catch (error) {
       logger.error('Failed to create subchat', { error, userId: req.user?.userId });
-      res.status(500).json({
-        success: false,
-        error: {
-          code: 'SUBCHAT_CREATION_FAILED',
-          message: 'Failed to create sub-chat',
-          timestamp: new Date().toISOString(),
-        },
-      } as ApiResponse);
+      fail(res, 500, 'SUBCHAT_CREATION_FAILED', 'Failed to create sub-chat');
     }
   }
 
-  /**
-   * Get sub-chat by ID with metadata and messages
-   * GET /api/subchats/:id
-   */
+  /** GET /api/subchats?conversationId=... - sub-chats with content, for rendering cards under messages. */
+  async listSubchats(req: Request, res: Response): Promise<void> {
+    try {
+      const userId = req.user!.userId as string;
+      const conversation = await findOwnedConversation(String(req.query.conversationId), userId);
+      if (!conversation) {
+        fail(res, 404, 'CONVERSATION_NOT_FOUND', 'Conversation not found or access denied');
+        return;
+      }
+
+      const subchats = await Subchat.find({
+        conversationId: conversation._id,
+        status: { $in: ['active', 'resolved'] },
+        messageCount: { $gt: 0 },
+      }).sort({ createdAt: 1 });
+
+      ok(res, { subchats: subchats.map(toSubchatDto) });
+    } catch (error) {
+      logger.error('Failed to list subchats', { error });
+      fail(res, 500, 'SUBCHAT_LIST_FAILED', 'Failed to list sub-chats');
+    }
+  }
+
+  /** GET /api/subchats/:id */
   async getSubchat(req: Request, res: Response): Promise<void> {
     try {
-      const { id } = req.params;
-      const userId = req.user?.userId;
-      const { page = 1, limit = 50, sortOrder = 'asc' } = req.query as any;
-
-      if (!userId) {
-        res.status(401).json({
-          success: false,
-          error: {
-            code: 'AUTHENTICATION_REQUIRED',
-            message: 'User authentication is required',
-            timestamp: new Date().toISOString(),
-          },
-        } as ApiResponse);
-        return;
-      }
-
-      // Validate subchat ID
-      if (!mongoose.Types.ObjectId.isValid(id)) {
-        res.status(400).json({
-          success: false,
-          error: {
-            code: 'INVALID_SUBCHAT_ID',
-            message: 'Invalid sub-chat ID format',
-            timestamp: new Date().toISOString(),
-          },
-        } as ApiResponse);
-        return;
-      }
-
-      // Find subchat and verify ownership
-      const subchat = await Subchat.findOne({
-        _id: id,
-        userId: userId === 'guest' ? 'guest' : new mongoose.Types.ObjectId(userId),
-      }).populate('conversationId', 'title');
-
+      const subchat = await findOwnedSubchat(req.params.id, req.user!.userId as string);
       if (!subchat) {
-        res.status(404).json({
-          success: false,
-          error: {
-            code: 'SUBCHAT_NOT_FOUND',
-            message: 'Sub-chat not found or access denied',
-            timestamp: new Date().toISOString(),
-          },
-        } as ApiResponse);
+        fail(res, 404, 'SUBCHAT_NOT_FOUND', 'Sub-chat not found or access denied');
         return;
       }
-
-      // Get messages with pagination
-      const pageNum = Math.max(1, parseInt(page as string) || 1);
-      const limitNum = Math.min(100, Math.max(1, parseInt(limit as string) || 50));
-
-      const messages = await SubchatMessage.findBySubchatId(id, {
-        page: pageNum,
-        limit: limitNum,
-        sortOrder: sortOrder as 'asc' | 'desc',
-      });
-
-      // Get total message count for pagination
-      const totalMessages = await SubchatMessage.countDocuments({ subchatId: id });
-      const totalPages = Math.ceil(totalMessages / limitNum);
-
-      const paginatedMessages: PaginatedResponse<any> = {
-        data: messages.map(msg => ({
-          id: msg.id,
-          role: msg.role,
-          content: msg.content,
-          metadata: msg.metadata,
-          createdAt: msg.createdAt,
-        })),
-        pagination: {
-          page: pageNum,
-          limit: limitNum,
-          total: totalMessages,
-          totalPages,
-          hasNext: pageNum < totalPages,
-          hasPrev: pageNum > 1,
-        },
-      };
-
-      logger.info('Subchat retrieved', {
-        subchatId: id,
-        userId,
-        messageCount: messages.length,
-        page: pageNum,
-        status: subchat.status,
-      });
-
-      res.json({
-        success: true,
-        data: {
-          subchat: {
-            id: subchat.id,
-            conversationId: subchat.conversationId,
-            title: subchat.title,
-            status: subchat.status,
-            contextMessage: subchat.contextMessage,
-            summary: subchat.summary,
-            includeInMemory: subchat.includeInMemory,
-            autoSend: subchat.autoSend,
-            messageCount: subchat.messageCount,
-            createdAt: subchat.createdAt,
-            updatedAt: subchat.updatedAt,
-            resolvedAt: subchat.resolvedAt,
-          },
-          messages: paginatedMessages,
-        },
-      } as ApiResponse);
+      const messages = await SubchatMessage.find({ subchatId: subchat._id }).sort({ createdAt: 1 }).limit(500);
+      ok(res, { subchat: toSubchatDto(subchat), messages: messages.map(toSubchatMessageDto) });
     } catch (error) {
-      logger.error('Failed to get subchat', { error, subchatId: req.params.id, userId: req.user?.userId });
-      res.status(500).json({
-        success: false,
-        error: {
-          code: 'SUBCHAT_RETRIEVAL_FAILED',
-          message: 'Failed to retrieve sub-chat',
-          timestamp: new Date().toISOString(),
-        },
-      } as ApiResponse);
+      logger.error('Failed to get subchat', { error, subchatId: req.params.id });
+      fail(res, 500, 'SUBCHAT_RETRIEVAL_FAILED', 'Failed to retrieve sub-chat');
     }
   }
 
   /**
-   * Add a message to sub-chat and get LLM response
    * POST /api/subchats/:id/messages
+   * Body: { content, stream? }. With stream=true the reply is sent as Server-Sent Events.
    */
   async addMessage(req: Request, res: Response): Promise<void> {
+    const content = typeof req.body.content === 'string' ? req.body.content.trim() : '';
+    const stream = req.body.stream === true;
+    let sse: ReturnType<typeof openSSE> | null = null;
+
     try {
-      const { id } = req.params;
-      const { content, role = 'user' } = req.body;
-      const userId = req.user?.userId;
-
-      if (!userId) {
-        res.status(401).json({
-          success: false,
-          error: {
-            code: 'AUTHENTICATION_REQUIRED',
-            message: 'User authentication is required',
-            timestamp: new Date().toISOString(),
-          },
-        } as ApiResponse);
-        return;
-      }
-
-      // Validate input
-      if (!content || typeof content !== 'string' || content.trim().length === 0) {
-        res.status(400).json({
-          success: false,
-          error: {
-            code: 'INVALID_MESSAGE_CONTENT',
-            message: 'Message content is required and must be a non-empty string',
-            timestamp: new Date().toISOString(),
-          },
-        } as ApiResponse);
-        return;
-      }
-
-      if (!mongoose.Types.ObjectId.isValid(id)) {
-        res.status(400).json({
-          success: false,
-          error: {
-            code: 'INVALID_SUBCHAT_ID',
-            message: 'Invalid sub-chat ID format',
-            timestamp: new Date().toISOString(),
-          },
-        } as ApiResponse);
-        return;
-      }
-
-      // Find subchat and verify ownership
-      const subchat = await Subchat.findOne({
-        _id: id,
-        userId: userId === 'guest' ? 'guest' : new mongoose.Types.ObjectId(userId),
-      });
-
+      const scope = await resolveScope(req);
+      const subchat = await findOwnedSubchat(req.params.id, scope.userId);
       if (!subchat) {
-        res.status(404).json({
-          success: false,
-          error: {
-            code: 'SUBCHAT_NOT_FOUND',
-            message: 'Sub-chat not found or access denied',
-            timestamp: new Date().toISOString(),
-          },
-        } as ApiResponse);
+        fail(res, 404, 'SUBCHAT_NOT_FOUND', 'Sub-chat not found or access denied');
+        return;
+      }
+      if (subchat.status !== 'active') {
+        fail(res, 409, 'SUBCHAT_NOT_ACTIVE', 'This sub-chat is merged. Reopen it to continue.');
+        return;
+      }
+      if (!content) {
+        fail(res, 400, 'INVALID_MESSAGE_CONTENT', 'Message content is required');
         return;
       }
 
-      // Check if subchat is active
-      if (!subchat.isActive()) {
-        res.status(400).json({
-          success: false,
-          error: {
-            code: 'SUBCHAT_NOT_ACTIVE',
-            message: 'Cannot add messages to a resolved or cancelled sub-chat',
-            timestamp: new Date().toISOString(),
-          },
-        } as ApiResponse);
+      const conversation = await findOwnedConversation(subchat.conversationId.toString(), scope.userId);
+      if (!conversation) {
+        fail(res, 404, 'CONVERSATION_NOT_FOUND', 'Parent conversation no longer exists');
         return;
       }
 
-      // Create user message
-      const userMessage = new SubchatMessage({
-        subchatId: new mongoose.Types.ObjectId(id),
-        role: role as 'user' | 'assistant' | 'system',
-        content: content.trim(),
-      });
+      const userMessage = await SubchatMessage.create({ subchatId: subchat._id, role: 'user', content });
+      await Subchat.updateOne({ _id: subchat._id }, { $inc: { messageCount: 1 } });
 
-      await userMessage.save();
-      await subchat.incrementMessageCount();
-
-      // Generate title from first user message if needed
-      if (subchat.messageCount === 1 && role === 'user') {
-        await subchat.generateTitle(content);
+      if (stream) {
+        sse = openSSE(res);
+        sse.send('user_message', toSubchatMessageDto(userMessage));
       }
 
-      let assistantMessage = null;
+      let assistantMessage: any = null;
+      let llmError: string | null = null;
 
-      // Generate LLM response for user messages
-      if (role === 'user') {
-        try {
-          // Get subchat history for context
-          const recentMessages = await SubchatMessage.find({ subchatId: id })
-            .sort({ createdAt: -1 })
-            .limit(20)
-            .lean();
+      try {
+        const prompt = await contextService.buildSubchatPrompt({
+          conversation,
+          scope,
+          selectedText: subchat.contextMessage,
+          parentMessageId: subchat.parentMessageId?.toString(),
+          query: content,
+        });
+        const recent = await SubchatMessage.find({ subchatId: subchat._id })
+          .sort({ createdAt: -1 })
+          .limit(contextService.subchatHistoryLimit)
+          .lean();
+        const history: LLMMessage[] = recent
+          .reverse()
+          .filter((m) => m.role === 'user' || m.role === 'assistant')
+          .map((m) => ({ role: m.role as 'user' | 'assistant', content: m.content }));
 
-          // Reverse to get chronological order
-          const contextMessages: LLMMessage[] = recentMessages
-            .reverse()
-            .map(msg => ({
-              role: msg.role as 'user' | 'assistant' | 'system',
-              content: msg.content,
-            }));
+        const messages: LLMMessage[] = [{ role: 'system', content: prompt.systemPrompt }, ...history];
+        const options = { maxTokens: prompt.answerAllQuestions ? 16000 : undefined };
+        const started = Date.now();
 
-          const startTime = Date.now();
-          const llmResponse = await llmService.chatCompletion(contextMessages, {
-            temperature: 0.7,
-            maxTokens: 2000,
-          });
-          const processingTime = Date.now() - startTime;
-
-          // Create assistant message
-          assistantMessage = new SubchatMessage({
-            subchatId: new mongoose.Types.ObjectId(id),
-            role: 'assistant',
-            content: llmResponse,
-            metadata: {
-              model: 'gpt-3.5-turbo', // This should come from the LLM service
-              processingTime,
-              tokens: Math.ceil(llmResponse.length / 4), // Rough token estimate
-            },
-          });
-
-          await assistantMessage.save();
-          await subchat.incrementMessageCount();
-
-          logger.info('LLM response generated for subchat', {
-            subchatId: id,
-            userId,
-            processingTime,
-            responseLength: llmResponse.length,
-          });
-        } catch (llmError) {
-          logger.error('Failed to generate LLM response for subchat', {
-            error: llmError,
-            subchatId: id,
-            userId,
-          });
-          
-          // Don't fail the entire request if LLM fails
-          // The user message was still saved successfully
+        let reply = '';
+        if (sse) {
+          for await (const token of llmService.chatCompletionStream(messages, options)) {
+            reply += token;
+            sse.send('token', { content: token });
+            if (sse.closed) break;
+          }
+        } else {
+          reply = await llmService.chatCompletion(messages, options);
         }
+
+        if (reply.trim()) {
+          assistantMessage = await SubchatMessage.create({
+            subchatId: subchat._id,
+            role: 'assistant',
+            content: reply,
+            metadata: { processingTime: Date.now() - started, tokens: Math.ceil(reply.length / 4) },
+          });
+          await Subchat.updateOne({ _id: subchat._id }, { $inc: { messageCount: 1 } });
+        }
+      } catch (error) {
+        llmError = error instanceof Error ? error.message : 'Failed to generate a response';
+        logger.error('Failed to generate sub-chat response', { error, subchatId: subchat.id });
       }
 
-      logger.info('Message added to subchat', {
-        subchatId: id,
-        userId,
-        messageRole: role,
-        hasLLMResponse: !!assistantMessage,
-        messageCount: subchat.messageCount,
-      });
+      if (sse) {
+        if (assistantMessage) sse.send('assistant_message', toSubchatMessageDto(assistantMessage));
+        else sse.send('error', { message: llmError ?? 'The model returned an empty response' });
+        sse.end();
+        return;
+      }
 
-      res.status(201).json({
-        success: true,
-        data: {
-          userMessage: {
-            id: userMessage.id,
-            role: userMessage.role,
-            content: userMessage.content,
-            createdAt: userMessage.createdAt,
-          },
-          assistantMessage: assistantMessage ? {
-            id: assistantMessage.id,
-            role: assistantMessage.role,
-            content: assistantMessage.content,
-            metadata: assistantMessage.metadata,
-            createdAt: assistantMessage.createdAt,
-          } : null,
-          subchat: {
-            id: subchat.id,
-            title: subchat.title,
-            messageCount: subchat.messageCount,
-            status: subchat.status,
-          },
+      ok(
+        res,
+        {
+          userMessage: toSubchatMessageDto(userMessage),
+          assistantMessage: assistantMessage ? toSubchatMessageDto(assistantMessage) : null,
+          llmError,
         },
-      } as ApiResponse);
+        201
+      );
     } catch (error) {
-      logger.error('Failed to add message to subchat', { error, subchatId: req.params.id, userId: req.user?.userId });
-      res.status(500).json({
-        success: false,
-        error: {
-          code: 'SUBCHAT_MESSAGE_CREATION_FAILED',
-          message: 'Failed to add message to sub-chat',
-          timestamp: new Date().toISOString(),
-        },
-      } as ApiResponse);
+      logger.error('Failed to add subchat message', { error, subchatId: req.params.id });
+      if (sse) {
+        sse.send('error', { message: 'Failed to add message to sub-chat' });
+        sse.end();
+        return;
+      }
+      fail(res, 500, 'SUBCHAT_MESSAGE_FAILED', 'Failed to add message to sub-chat');
     }
   }
 
-  /**
-   * Stream LLM response for sub-chat using SSE
-   * GET /api/subchats/:id/stream
-   */
-  async streamResponse(req: Request, res: Response): Promise<void> {
+  /** POST /api/subchats/:id/reopen - make a merged sub-chat editable again. */
+  async reopenSubchat(req: Request, res: Response): Promise<void> {
     try {
-      const { id } = req.params;
-      const { message, role = 'user' } = req.query as any;
-      const userId = req.user?.userId;
-
-      if (!userId) {
-        res.status(401).json({
-          success: false,
-          error: {
-            code: 'AUTHENTICATION_REQUIRED',
-            message: 'User authentication is required',
-            timestamp: new Date().toISOString(),
-          },
-        } as ApiResponse);
-        return;
-      }
-
-      // Validate subchat ID
-      if (!mongoose.Types.ObjectId.isValid(id)) {
-        res.status(400).json({
-          success: false,
-          error: {
-            code: 'INVALID_SUBCHAT_ID',
-            message: 'Invalid sub-chat ID format',
-            timestamp: new Date().toISOString(),
-          },
-        } as ApiResponse);
-        return;
-      }
-
-      // Validate message content
-      if (!message || typeof message !== 'string' || message.trim().length === 0) {
-        res.status(400).json({
-          success: false,
-          error: {
-            code: 'INVALID_MESSAGE_CONTENT',
-            message: 'Message content is required and must be a non-empty string',
-            timestamp: new Date().toISOString(),
-          },
-        } as ApiResponse);
-        return;
-      }
-
-      // Find subchat and verify ownership
-      const subchat = await Subchat.findOne({
-        _id: id,
-        userId: userId === 'guest' ? 'guest' : new mongoose.Types.ObjectId(userId),
-      });
-
+      const subchat = await findOwnedSubchat(req.params.id, req.user!.userId as string);
       if (!subchat) {
-        res.status(404).json({
-          success: false,
-          error: {
-            code: 'SUBCHAT_NOT_FOUND',
-            message: 'Sub-chat not found or access denied',
-            timestamp: new Date().toISOString(),
-          },
-        } as ApiResponse);
+        fail(res, 404, 'SUBCHAT_NOT_FOUND', 'Sub-chat not found or access denied');
         return;
       }
-
-      // Check if subchat is active
-      if (!subchat.isActive()) {
-        res.status(400).json({
-          success: false,
-          error: {
-            code: 'SUBCHAT_NOT_ACTIVE',
-            message: 'Cannot stream responses for a resolved or cancelled sub-chat',
-            timestamp: new Date().toISOString(),
-          },
-        } as ApiResponse);
+      if (subchat.status === 'cancelled') {
+        fail(res, 409, 'SUBCHAT_CANCELLED', 'A discarded sub-chat cannot be reopened');
         return;
       }
-
-      // Generate unique client ID for this streaming session
-      const clientId = `subchat_${id}_${uuidv4()}`;
-
-      // Initialize SSE connection
-      streamingService.initializeSSEConnection(clientId, res);
-
-      try {
-        // Save user message first
-        const userMessage = new SubchatMessage({
-          subchatId: new mongoose.Types.ObjectId(id),
-          role: role as 'user' | 'assistant' | 'system',
-          content: message.trim(),
-          metadata: {
-            isStreaming: true,
-          },
-        });
-
-        await userMessage.save();
-        await subchat.incrementMessageCount();
-
-        // Generate title from first user message if needed
-        if (subchat.messageCount === 1 && role === 'user') {
-          await subchat.generateTitle(message);
-        }
-
-        // Send user message event
-        streamingService.sendCustomEvent(clientId, 'user_message', {
-          id: userMessage.id,
-          role: userMessage.role,
-          content: userMessage.content,
-          createdAt: userMessage.createdAt,
-        });
-
-        // Get subchat history for context
-        const recentMessages = await SubchatMessage.find({ subchatId: id })
-          .sort({ createdAt: -1 })
-          .limit(20)
-          .lean();
-
-        // Reverse to get chronological order
-        const contextMessages: LLMMessage[] = recentMessages
-          .reverse()
-          .map(msg => ({
-            role: msg.role as 'user' | 'assistant' | 'system',
-            content: msg.content,
-          }));
-
-        // Track the full response for saving
-        let fullResponse = '';
-        let tokenCount = 0;
-        let assistantMessageId: string | null = null;
-        const startTime = Date.now();
-
-        // Create streaming request with proper structure
-        const streamingRequest = {
-          messages: contextMessages,
-          options: {
-            temperature: 0.7,
-            maxTokens: 2000,
-            onToken: (token: string) => {
-              fullResponse += token;
-              tokenCount++;
-            },
-            onComplete: async (response: string) => {
-              const processingTime = Date.now() - startTime;
-              
-              try {
-                // Save assistant message
-                const assistantMessage = new SubchatMessage({
-                  subchatId: new mongoose.Types.ObjectId(id),
-                  role: 'assistant',
-                  content: response,
-                  metadata: {
-                    model: 'gpt-3.5-turbo', // This should come from the LLM service
-                    processingTime,
-                    tokens: tokenCount,
-                    isStreaming: true,
-                  },
-                });
-
-                await assistantMessage.save();
-                await subchat.incrementMessageCount();
-                assistantMessageId = assistantMessage.id;
-
-                // Send completion event with message metadata
-                streamingService.sendCustomEvent(clientId, 'assistant_message_complete', {
-                  id: assistantMessage.id,
-                  role: assistantMessage.role,
-                  content: assistantMessage.content,
-                  metadata: assistantMessage.metadata,
-                  createdAt: assistantMessage.createdAt,
-                  subchat: {
-                    id: subchat.id,
-                    messageCount: subchat.messageCount,
-                  },
-                });
-
-                logger.info('Streaming LLM response completed for subchat', {
-                  subchatId: id,
-                  userId,
-                  clientId,
-                  processingTime,
-                  tokenCount,
-                  responseLength: response.length,
-                });
-              } catch (saveError) {
-                logger.error('Failed to save streamed assistant message', {
-                  subchatId: id,
-                  userId,
-                  clientId,
-                  error: saveError,
-                });
-                
-                streamingService.sendCustomEvent(clientId, 'save_error', {
-                  error: 'Failed to save assistant message',
-                  timestamp: new Date().toISOString(),
-                });
-              }
-            },
-            onError: (error: Error) => {
-              logger.error('Streaming error for subchat', {
-                subchatId: id,
-                userId,
-                clientId,
-                error: error.message,
-              });
-            },
-          },
-        };
-
-        // Start the streaming
-        await streamingService.streamLLMResponse(clientId, streamingRequest);
-
-        logger.info('Subchat streaming session started', {
-          subchatId: id,
-          userId,
-          clientId,
-          messageLength: message.length,
-        });
-
-      } catch (streamError) {
-        logger.error('Failed to start subchat streaming', {
-          subchatId: id,
-          userId,
-          clientId,
-          error: streamError,
-        });
-
-        // Send error event to client
-        if (streamingService.isClientConnected(clientId)) {
-          streamingService.sendCustomEvent(clientId, 'stream_error', {
-            error: streamError instanceof Error ? streamError.message : 'Unknown streaming error',
-            timestamp: new Date().toISOString(),
-          });
-        }
-
-        // Disconnect client
-        streamingService.disconnectClient(clientId);
-      }
-
+      // The previously merged summary stays in the parent conversation until the sub-chat is merged again.
+      subchat.status = 'active';
+      await subchat.save();
+      ok(res, toSubchatDto(subchat));
     } catch (error) {
-      logger.error('Failed to initialize subchat streaming', { 
-        error, 
-        subchatId: req.params.id, 
-        userId: req.user?.userId 
-      });
-      
-      // If we haven't started SSE yet, send JSON error
-      if (!res.headersSent) {
-        res.status(500).json({
-          success: false,
-          error: {
-            code: 'SUBCHAT_STREAMING_FAILED',
-            message: 'Failed to initialize sub-chat streaming',
-            timestamp: new Date().toISOString(),
-          },
-        } as ApiResponse);
+      logger.error('Failed to reopen subchat', { error, subchatId: req.params.id });
+      fail(res, 500, 'SUBCHAT_REOPEN_FAILED', 'Failed to reopen sub-chat');
+    }
+  }
+
+  /** DELETE /api/subchats/:id - discard a sub-chat and anything it contributed to the parent conversation. */
+  async deleteSubchat(req: Request, res: Response): Promise<void> {
+    try {
+      const userId = req.user!.userId as string;
+      const subchat = await findOwnedSubchat(req.params.id, userId);
+      if (!subchat) {
+        fail(res, 404, 'SUBCHAT_NOT_FOUND', 'Sub-chat not found or access denied');
+        return;
       }
+
+      await Message.deleteMany({
+        conversationId: subchat.conversationId,
+        role: 'system',
+        'metadata.kind': 'subchat_summary',
+        'metadata.subchatId': subchat._id,
+      });
+      await memoryService.deleteMemory(userId, subchat.id).catch(() => false);
+      await SubchatMessage.deleteMany({ subchatId: subchat._id });
+      await Subchat.deleteOne({ _id: subchat._id });
+
+      ok(res, { deletedSubchatId: subchat.id });
+    } catch (error) {
+      logger.error('Failed to delete subchat', { error, subchatId: req.params.id });
+      fail(res, 500, 'SUBCHAT_DELETE_FAILED', 'Failed to discard sub-chat');
     }
   }
 }

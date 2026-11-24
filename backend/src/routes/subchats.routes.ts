@@ -1,144 +1,82 @@
 import { Router } from 'express';
+import { body, param, query } from 'express-validator';
 import { subchatsController } from '../controllers/subchats.controller';
 import { mergeController } from '../controllers/merge.controller';
 import { authenticate, validateGuestMode, applyUserBasedRateLimit } from '../middleware/auth.middleware';
-const { body, param, query } = require('express-validator');
 import { validationMiddleware } from '../middleware/validation.middleware';
+import { llmLimiter } from '../middleware/rateLimiter';
 
 const router = Router();
 
-// Apply authentication and guest validation to all routes
 router.use(validateGuestMode);
 router.use(authenticate);
 router.use(applyUserBasedRateLimit);
 
-/**
- * POST /api/subchats
- * Create a new sub-chat with context seeding
- */
+/** POST /api/subchats - create a sub-chat branched from a message (optionally from selected text) */
 router.post(
   '/',
   [
-    body('conversationId')
-      .isMongoId()
-      .withMessage('Valid conversation ID is required'),
-    body('parentMessageId')
-      .optional()
-      .isMongoId()
-      .withMessage('Parent message ID must be a valid MongoDB ObjectId'),
-    body('contextMessage')
-      .optional()
-      .isString()
-      .trim()
-      .isLength({ min: 1, max: 10000 })
-      .withMessage('Context message must be a string between 1 and 10000 characters'),
-    body('title')
-      .optional()
-      .isString()
-      .trim()
-      .isLength({ min: 1, max: 200 })
-      .withMessage('Title must be a string between 1 and 200 characters'),
-    body('includeInMemory')
-      .optional()
-      .isBoolean()
-      .withMessage('includeInMemory must be a boolean'),
-    body('autoSend')
-      .optional()
-      .isBoolean()
-      .withMessage('autoSend must be a boolean'),
+    body('conversationId').isMongoId().withMessage('Valid conversation ID is required'),
+    body('parentMessageId').optional().isMongoId().withMessage('Parent message ID must be a valid ID'),
+    body('contextMessage').optional().isString().isLength({ min: 1, max: 10000 }),
+    body('title').optional().isString().trim().isLength({ min: 1, max: 200 }),
   ],
   validationMiddleware,
   subchatsController.createSubchat.bind(subchatsController)
 );
 
-/**
- * GET /api/subchats/:id
- * Get sub-chat by ID with metadata and messages (paginated)
- */
+/** GET /api/subchats?conversationId=... - sub-chats of a conversation */
+router.get(
+  '/',
+  [query('conversationId').isMongoId().withMessage('Valid conversation ID is required')],
+  validationMiddleware,
+  subchatsController.listSubchats.bind(subchatsController)
+);
+
+/** GET /api/subchats/:id - sub-chat with its messages */
 router.get(
   '/:id',
-  [
-    param('id')
-      .isMongoId()
-      .withMessage('Invalid sub-chat ID'),
-    query('page')
-      .optional()
-      .isInt({ min: 1 })
-      .withMessage('Page must be a positive integer'),
-    query('limit')
-      .optional()
-      .isInt({ min: 1, max: 100 })
-      .withMessage('Limit must be between 1 and 100'),
-    query('sortOrder')
-      .optional()
-      .isIn(['asc', 'desc'])
-      .withMessage('SortOrder must be either asc or desc'),
-  ],
+  [param('id').isMongoId().withMessage('Invalid sub-chat ID')],
   validationMiddleware,
   subchatsController.getSubchat.bind(subchatsController)
 );
 
-/**
- * POST /api/subchats/:id/messages
- * Add a message to sub-chat and get LLM response
- */
+/** POST /api/subchats/:id/messages - send a message and get the reply (JSON or SSE with stream=true) */
 router.post(
   '/:id/messages',
+  llmLimiter,
   [
-    param('id')
-      .isMongoId()
-      .withMessage('Invalid sub-chat ID'),
-    body('content')
-      .isString()
-      .trim()
-      .isLength({ min: 1, max: 50000 })
-      .withMessage('Content must be a string between 1 and 50000 characters'),
-    body('role')
-      .optional()
-      .isIn(['user', 'assistant', 'system'])
-      .withMessage('Role must be one of: user, assistant, system'),
+    param('id').isMongoId().withMessage('Invalid sub-chat ID'),
+    body('content').isString().trim().isLength({ min: 1, max: 50000 }),
+    body('stream').optional().isBoolean(),
   ],
   validationMiddleware,
   subchatsController.addMessage.bind(subchatsController)
 );
 
-/**
- * GET /api/subchats/:id/stream
- * Stream LLM response for sub-chat using SSE
- */
-router.get(
-  '/:id/stream',
-  [
-    param('id')
-      .isMongoId()
-      .withMessage('Invalid sub-chat ID'),
-    query('message')
-      .isString()
-      .trim()
-      .isLength({ min: 1, max: 50000 })
-      .withMessage('Message must be a string between 1 and 50000 characters'),
-    query('role')
-      .optional()
-      .isIn(['user', 'assistant', 'system'])
-      .withMessage('Role must be one of: user, assistant, system'),
-  ],
-  validationMiddleware,
-  subchatsController.streamResponse.bind(subchatsController)
-);
-
-/**
- * POST /api/subchats/:id/merge
- * Merge sub-chat back into parent conversation with summarization
- */
+/** POST /api/subchats/:id/merge - merge back into the parent conversation (saveContext true/false) */
 router.post(
   '/:id/merge',
-  [
-    param('id')
-      .isMongoId()
-      .withMessage('Invalid sub-chat ID'),
-  ],
+  llmLimiter,
+  [param('id').isMongoId().withMessage('Invalid sub-chat ID'), body('saveContext').optional().isBoolean()],
   validationMiddleware,
   mergeController.mergeSubchat.bind(mergeController)
+);
+
+/** POST /api/subchats/:id/reopen - continue a merged sub-chat */
+router.post(
+  '/:id/reopen',
+  [param('id').isMongoId().withMessage('Invalid sub-chat ID')],
+  validationMiddleware,
+  subchatsController.reopenSubchat.bind(subchatsController)
+);
+
+/** DELETE /api/subchats/:id - discard a sub-chat */
+router.delete(
+  '/:id',
+  [param('id').isMongoId().withMessage('Invalid sub-chat ID')],
+  validationMiddleware,
+  subchatsController.deleteSubchat.bind(subchatsController)
 );
 
 export { router as subchatRoutes };

@@ -104,7 +104,7 @@ check_version() {
 
 # Function to create index if it doesn't exist
 create_index() {
-    echo "Setting up subchat-memories index..."
+    echo "Setting up branchat-memories index..."
     
     CURL_CMD="curl -s"
     if [ ! -z "$ELASTIC_API_KEY" ]; then
@@ -114,12 +114,12 @@ create_index() {
     fi
     
     # Check if index exists
-    INDEX_EXISTS=$(eval "$CURL_CMD -o /dev/null -w '%{http_code}' $ELASTIC_URL/subchat-memories")
+    INDEX_EXISTS=$(eval "$CURL_CMD -o /dev/null -w '%{http_code}' $ELASTIC_URL/branchat-memories")
     
     if [ "$INDEX_EXISTS" = "200" ]; then
-        echo -e "${GREEN}✓${NC} Index 'subchat-memories' already exists"
+        echo -e "${GREEN}✓${NC} Index 'branchat-memories' already exists"
     else
-        echo "Creating index 'subchat-memories'..."
+        echo "Creating index 'branchat-memories'..."
         
         # The actual index creation will be handled by the application
         # This script just verifies the setup
@@ -156,7 +156,7 @@ echo "Environment: $ENVIRONMENT"
 echo "URL: $ELASTIC_URL"
 echo ""
 echo "The application will automatically:"
-echo "- Create the 'subchat-memories' index on first run"
+echo "- Create the 'branchat-memories' index on first run"
 echo "- Detect vector support capabilities"
 echo "- Configure appropriate mappings"
 echo ""

@@ -17,6 +17,9 @@ export interface IMessage extends Document {
     subchatId?: mongoose.Types.ObjectId;
     memoryUsed?: boolean;
     memoryCount?: number;
+    kind?: 'subchat_summary';
+    selectedText?: string;
+    parentMessageId?: mongoose.Types.ObjectId;
   };
   createdAt: Date;
   updatedAt: Date;
@@ -61,6 +64,7 @@ const messageSchema = new Schema<IMessage>({
   
   embedding: {
     type: [Number],
+    default: undefined,
     select: false, // Don't include by default to save bandwidth
   },
   
@@ -97,6 +101,17 @@ const messageSchema = new Schema<IMessage>({
     memoryCount: {
       type: Number,
       min: 0,
+    },
+    kind: {
+      type: String,
+      enum: ['subchat_summary'],
+    },
+    selectedText: {
+      type: String,
+      maxlength: 10000,
+    },
+    parentMessageId: {
+      type: Schema.Types.ObjectId,
     },
   },
 }, {

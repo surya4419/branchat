@@ -1,66 +1,87 @@
-export interface Profile {
+export interface User {
   id: string;
-  email: string;
-  created_at: string;
-  updated_at: string;
+  email?: string;
+  name?: string;
+  isGuest?: boolean;
+  memoryOptIn?: boolean;
 }
 
 export interface Conversation {
   id: string;
-  user_id: string;
   title: string;
-  use_memory: boolean;
-  use_previous_knowledge: boolean;
-  voice_input_enabled: boolean;
-  parent_conversation_id: string | null;
-  parent_message_id: string | null;
-  created_at: string;
-  updated_at: string;
+  usePreviousKnowledge: boolean;
+  messageCount: number;
+  lastMessageAt: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MessageMetadata {
+  memoryUsed?: boolean;
+  memoryCount?: number;
+  processingTime?: number;
 }
 
 export interface Message {
   id: string;
-  conversation_id: string;
-  role: 'user' | 'assistant' | 'system';
+  role: 'user' | 'assistant';
   content: string;
-  is_summary: boolean;
-  summary_details: SummaryDetails | null;
-  created_at: string;
+  createdAt: string;
   metadata?: MessageMetadata;
+  /** True while the reply is still streaming in. */
+  streaming?: boolean;
+  /** Set when the model failed to answer this message. */
+  error?: string;
 }
 
-export interface MessageMetadata {
-  hasInlineSummary?: boolean;
-  inlineSummaryCount?: number;
-  model?: string;
-  processingTime?: number;
-  tokens?: number;
-  subChatHistories?: SubChatHistory[];
-}
+export type SubchatStatus = 'active' | 'resolved' | 'cancelled';
 
-export interface SubChatHistory {
+export interface Subchat {
   id: string;
-  parentMessageId: string;
+  conversationId: string;
+  parentMessageId: string | null;
   selectedText: string;
-  messages: Message[];
-  mergedAt: string;
+  title: string;
+  status: SubchatStatus;
+  summary: string;
+  contextSaved: boolean;
+  messageCount: number;
+  createdAt: string;
+  resolvedAt: string | null;
 }
 
-export interface SummaryDetails {
-  sub_chat_id?: string;
-  summary_preview?: string;
-  full_summary?: string;
-}
-
-export interface Summary {
+export interface SubchatMessage {
   id: string;
-  conversation_id: string;
+  role: 'user' | 'assistant';
   content: string;
-  context: string;
-  is_active: boolean;
-  created_at: string;
+  createdAt: string;
+  streaming?: boolean;
+  error?: string;
 }
 
-export interface ConversationWithMessages extends Conversation {
-  messages: Message[];
+export interface MergeSummary {
+  summary: string;
+  actions: string[];
+  artifacts: string[];
+  keywords: string[];
+}
+
+export interface MemoryItem {
+  id: string;
+  conversationId?: string;
+  title?: string;
+  summary: string;
+  keywords: string[];
+  actions: string[];
+  artifacts: string[];
+  createdAt: string;
+}
+
+export interface DocumentInfo {
+  id: string;
+  filename: string;
+  fileType: string;
+  totalChunks: number;
+  textLength: number;
+  processedAt: string;
 }

@@ -1,7 +1,8 @@
 import { useState, useMemo } from 'react';
 import { Plus, MessageSquare, MoreHorizontal, Edit3, Trash2, Check, X, Search, Menu } from 'lucide-react';
 import { Conversation } from '../../types';
-import { conversationStorage } from '../../lib/conversationStorage';
+import { conversationApi } from '../../lib/api';
+import { showToast } from '../Toast';
 
 interface BranChatSidebarProps {
   conversations: Conversation[];
@@ -30,20 +31,7 @@ export function BranChatSidebar({
   const [renameValue, setRenameValue] = useState<string>('');
   const [isDeleting, setIsDeleting] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState<string>('');
-  const [isSearchFocused, setIsSearchFocused] = useState<boolean>(false);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState<string | null>(null);
-
-  const formatDate = (dateString: string) => {
-    const date = new Date(dateString);
-    const now = new Date();
-    const diffTime = Math.abs(now.getTime() - date.getTime());
-    const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
-
-    if (diffDays === 1) return 'Today';
-    if (diffDays === 2) return 'Yesterday';
-    if (diffDays <= 7) return `${diffDays} days ago`;
-    return date.toLocaleDateString();
-  };
 
   const truncateTitle = (title: string, maxLength: number = 30) => {
     return title.length > maxLength ? title.substring(0, maxLength) + '...' : title;
@@ -71,12 +59,10 @@ export function BranChatSidebar({
     if (!renameValue.trim()) return;
     
     try {
-      const success = await conversationStorage.renameConversation(conversationId, renameValue.trim());
-      if (success) {
-        onConversationUpdated?.();
-      }
+      await conversationApi.rename(conversationId, renameValue.trim());
+      onConversationUpdated?.();
     } catch (error) {
-      console.error('Failed to rename conversation:', error);
+      showToast(error instanceof Error ? error.message : 'Failed to rename conversation', 'error');
     } finally {
       setRenamingId(null);
       setRenameValue('');
@@ -98,16 +84,13 @@ export function BranChatSidebar({
     setShowDeleteConfirm(null);
     
     try {
-      const success = await conversationStorage.deleteConversation(conversationId);
-      if (success) {
-        // If we're deleting the current conversation, use special handler
-        if (conversationId === currentConversationId) {
-          onCurrentConversationDeleted?.();
-        }
-        onConversationUpdated?.();
+      await conversationApi.remove(conversationId);
+      if (conversationId === currentConversationId) {
+        onCurrentConversationDeleted?.();
       }
+      onConversationUpdated?.();
     } catch (error) {
-      console.error('Failed to delete conversation:', error);
+      showToast(error instanceof Error ? error.message : 'Failed to delete conversation', 'error');
     } finally {
       setIsDeleting(null);
     }
@@ -147,7 +130,7 @@ export function BranChatSidebar({
           <button
             className="flex items-center justify-center p-2.5 rounded-full hover:bg-gray-100 dark:hover:bg-gray-700 transition-colors text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-white w-full"
             title="Search chats"
-            onClick={() => setIsSearchFocused(true)}
+            
           >
             <Search size={18} />
           </button>
@@ -188,8 +171,8 @@ export function BranChatSidebar({
             placeholder="Search"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            onFocus={() => setIsSearchFocused(true)}
-            onBlur={() => setIsSearchFocused(false)}
+            
+            
             className="w-full pl-10 pr-3 py-2 text-sm bg-gray-50 dark:bg-gray-800 border-0 rounded-full focus:outline-none focus:ring-2 focus:ring-[#1a73e8] text-gray-900 dark:text-gray-100 placeholder-gray-500 dark:placeholder-gray-400"
           />
           {searchQuery && (
@@ -224,7 +207,6 @@ export function BranChatSidebar({
               onMouseEnter={() => setHoveredId(conversation.id)}
               onMouseLeave={() => setHoveredId(null)}
               onClick={() => {
-                console.log('🖱️ Sidebar: Clicking conversation:', conversation.id, conversation.title);
                 onSelectConversation(conversation.id);
               }}
             >

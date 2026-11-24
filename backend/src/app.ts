@@ -5,6 +5,7 @@ import { apiLimiter } from './middleware/rateLimiter';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler';
 import { logger } from './utils/logger';
 import { getDatabaseHealth } from './config/database';
+import { memoryService } from './services/memory.service';
 
 const app = express();
 
@@ -42,6 +43,7 @@ app.get('/health', async (req, res) => {
       uptime: process.uptime(),
       environment: process.env.NODE_ENV,
       databases: dbHealth,
+      memory: { elasticsearch: memoryService.isElasticAvailable() },
     };
 
     const statusCode = dbHealth.overall === 'healthy' ? 200 : 503;

@@ -19,7 +19,7 @@ export const apiLimiter = rateLimit({
 // Stricter rate limiter for LLM endpoints
 export const llmLimiter = rateLimit({
   windowMs: 60 * 1000, // 1 minute
-  max: 20, // 20 requests per minute
+  max: config.rateLimit.llmPerMinute,
   message: {
     error: {
       code: 'LLM_RATE_LIMIT_EXCEEDED',
@@ -34,7 +34,8 @@ export const llmLimiter = rateLimit({
 // Auth rate limiter
 export const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 5, // 5 attempts per window
+  max: 20, // failed attempts per window
+  skipSuccessfulRequests: true,
   message: {
     error: {
       code: 'AUTH_RATE_LIMIT_EXCEEDED',

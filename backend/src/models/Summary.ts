@@ -8,6 +8,8 @@ export interface ISummary extends Document {
   title: string;
   content: string;
   keywords: string[];
+  actions: string[];
+  artifacts: string[];
   embedding?: number[]; // Vector embedding for semantic search
   elasticId?: string; // Corresponding Elastic Search document ID
   syncedAt?: Date; // Last sync with Elastic Search
@@ -61,9 +63,13 @@ const summarySchema = new Schema<ISummary>({
     maxlength: 50,
   }],
   
-  embedding: [{
-    type: Number,
-  }],
+  actions: [{ type: String, trim: true, maxlength: 500 }],
+  artifacts: [{ type: String, trim: true, maxlength: 1000 }],
+  embedding: {
+    type: [Number],
+    default: undefined,
+    select: false,
+  },
   
   elasticId: {
     type: String,
@@ -93,9 +99,6 @@ const summarySchema = new Schema<ISummary>({
 
 // Indexes
 summarySchema.index({ userId: 1, createdAt: -1 });
-summarySchema.index({ conversationId: 1 });
-summarySchema.index({ subchatId: 1 }, { unique: true });
-summarySchema.index({ elasticId: 1 }, { sparse: true });
 summarySchema.index({ keywords: 1 });
 summarySchema.index({ syncedAt: 1 });
 

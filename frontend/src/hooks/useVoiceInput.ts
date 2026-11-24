@@ -1,117 +1,136 @@
-import { useState, useRef, useCallback } from 'react';
+import { useState, useRef, useCallback, useEffect } from 'react';
+import { voiceApi } from '../lib/api';
 
 interface UseVoiceInputProps {
+  /** Called with the transcribed text once recording stops and Gemini has transcribed it. */
   onTranscript: (text: string) => void;
   onError?: (error: string) => void;
 }
 
+const TARGET_SAMPLE_RATE = 16000;
+const MAX_RECORDING_MS = 4 * 60 * 1000;
+
+/** Encode mono float samples as a 16-bit PCM WAV file. */
+function encodeWav(samples: Float32Array, sampleRate: number): Blob {
+  const buffer = new ArrayBuffer(44 + samples.length * 2);
+  const view = new DataView(buffer);
+  const write = (offset: number, text: string) => {
+    for (let i = 0; i < text.length; i++) view.setUint8(offset + i, text.charCodeAt(i));
+  };
+
+  write(0, 'RIFF');
+  view.setUint32(4, 36 + samples.length * 2, true);
+  write(8, 'WAVE');
+  write(12, 'fmt ');
+  view.setUint32(16, 16, true); // PCM chunk size
+  view.setUint16(20, 1, true); // PCM format
+  view.setUint16(22, 1, true); // mono
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true); // byte rate
+  view.setUint16(32, 2, true); // block align
+  view.setUint16(34, 16, true); // bits per sample
+  write(36, 'data');
+  view.setUint32(40, samples.length * 2, true);
+
+  for (let i = 0; i < samples.length; i++) {
+    const s = Math.max(-1, Math.min(1, samples[i]));
+    view.setInt16(44 + i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+  }
+  return new Blob([buffer], { type: 'audio/wav' });
+}
+
+/** Decode a recording and resample it to 16 kHz mono WAV, a format Gemini accepts everywhere. */
+async function toWav(recording: Blob): Promise<Blob> {
+  const arrayBuffer = await recording.arrayBuffer();
+  const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+  const context = new AudioCtx();
+  try {
+    const decoded = await context.decodeAudioData(arrayBuffer);
+    const length = Math.ceil(decoded.duration * TARGET_SAMPLE_RATE);
+    const offline = new OfflineAudioContext(1, length, TARGET_SAMPLE_RATE);
+    const source = offline.createBufferSource();
+    source.buffer = decoded;
+    source.connect(offline.destination);
+    source.start();
+    const rendered = await offline.startRendering();
+    return encodeWav(rendered.getChannelData(0), TARGET_SAMPLE_RATE);
+  } finally {
+    await context.close();
+  }
+}
+
+/**
+ * Voice input: records from the microphone, then sends the audio to the backend,
+ * which transcribes it with Gemini.
+ */
 export function useVoiceInput({ onTranscript, onError }: UseVoiceInputProps) {
   const [isRecording, setIsRecording] = useState(false);
-  const recognitionRef = useRef<any>(null);
-  const finalTranscriptRef = useRef<string>('');
-  const isStoppedRef = useRef<boolean>(false);
+  const [isTranscribing, setIsTranscribing] = useState(false);
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const chunksRef = useRef<Blob[]>([]);
+  const timeoutRef = useRef<number | null>(null);
 
-  const startRecording = useCallback(() => {
-    const SpeechRecognition = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
-    
-    if (!SpeechRecognition) {
-      onError?.('Speech recognition not supported. Please use Chrome or Edge.');
+  const releaseMicrophone = useCallback(() => {
+    if (timeoutRef.current) window.clearTimeout(timeoutRef.current);
+    timeoutRef.current = null;
+    streamRef.current?.getTracks().forEach((track) => track.stop());
+    streamRef.current = null;
+  }, []);
+
+  useEffect(() => releaseMicrophone, [releaseMicrophone]);
+
+  const stopRecording = useCallback(() => {
+    const recorder = recorderRef.current;
+    if (recorder && recorder.state !== 'inactive') recorder.stop();
+  }, []);
+
+  const startRecording = useCallback(async () => {
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      onError?.('Voice input is not supported in this browser.');
       return;
     }
 
-    // Create new recognition instance
-    const recognition = new SpeechRecognition();
-    recognition.continuous = true;
-    recognition.interimResults = true;
-    recognition.lang = 'en-US';
-
-    // Reset transcript and stopped flag
-    finalTranscriptRef.current = '';
-    isStoppedRef.current = false;
-
-    recognition.onstart = () => {
-      setIsRecording(true);
-    };
-
-    recognition.onresult = (event: any) => {
-      // Don't process results if recording was stopped
-      if (isStoppedRef.current) {
-        return;
-      }
-      
-      let interimTranscript = '';
-      let finalTranscript = '';
-      
-      // Process all results
-      for (let i = 0; i < event.results.length; i++) {
-        const transcript = event.results[i][0].transcript;
-        
-        if (event.results[i].isFinal) {
-          finalTranscript += transcript + ' ';
-        } else {
-          interimTranscript += transcript;
-        }
-      }
-
-      // Update accumulated final transcript
-      if (finalTranscript) {
-        finalTranscriptRef.current += finalTranscript;
-      }
-
-      // Send complete transcript (final + interim) for live display
-      const completeTranscript = (finalTranscriptRef.current + interimTranscript).trim();
-      if (completeTranscript) {
-        onTranscript(completeTranscript);
-      }
-    };
-
-    recognition.onerror = (event: any) => {
-      setIsRecording(false);
-      
-      if (event.error === 'not-allowed') {
-        onError?.('Microphone access denied. Please allow microphone permissions.');
-      } else if (event.error === 'no-speech') {
-        onError?.('No speech detected. Please try again.');
-      } else if (event.error !== 'aborted') {
-        onError?.(`Speech recognition error: ${event.error}`);
-      }
-    };
-
-    recognition.onend = () => {
-      setIsRecording(false);
-      
-      // Only send final transcript if not manually stopped
-      if (!isStoppedRef.current && finalTranscriptRef.current.trim()) {
-        onTranscript(finalTranscriptRef.current.trim());
-      }
-    };
-
-    recognitionRef.current = recognition;
-
     try {
-      recognition.start();
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      streamRef.current = stream;
+      chunksRef.current = [];
+
+      const recorder = new MediaRecorder(stream);
+      recorderRef.current = recorder;
+
+      recorder.ondataavailable = (event) => {
+        if (event.data.size > 0) chunksRef.current.push(event.data);
+      };
+
+      recorder.onstop = async () => {
+        setIsRecording(false);
+        releaseMicrophone();
+        const recording = new Blob(chunksRef.current, { type: recorder.mimeType });
+        chunksRef.current = [];
+        if (recording.size === 0) return;
+
+        setIsTranscribing(true);
+        try {
+          const text = await voiceApi.transcribe(await toWav(recording));
+          if (text) onTranscript(text);
+          else onError?.('No speech was detected. Please try again.');
+        } catch (error) {
+          onError?.(error instanceof Error ? error.message : 'Voice transcription failed.');
+        } finally {
+          setIsTranscribing(false);
+        }
+      };
+
+      recorder.start();
+      setIsRecording(true);
+      timeoutRef.current = window.setTimeout(stopRecording, MAX_RECORDING_MS);
     } catch (error) {
-      onError?.('Failed to start recording. Please try again.');
+      releaseMicrophone();
+      const denied = error instanceof DOMException && error.name === 'NotAllowedError';
+      onError?.(denied ? 'Microphone access was denied.' : 'Could not start recording.');
     }
-  }, [onTranscript, onError]);
+  }, [onError, onTranscript, releaseMicrophone, stopRecording]);
 
-  const stopRecording = useCallback(() => {
-    // Mark as stopped to prevent further transcript updates
-    isStoppedRef.current = true;
-    
-    if (recognitionRef.current) {
-      try {
-        recognitionRef.current.stop();
-      } catch (error) {
-        console.error('Error stopping recognition:', error);
-      }
-    }
-    setIsRecording(false);
-  }, []);
-
-  return {
-    isRecording,
-    startRecording,
-    stopRecording,
-  };
+  return { isRecording, isTranscribing, startRecording, stopRecording };
 }

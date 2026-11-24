@@ -1,5 +1,7 @@
 import { Router } from 'express';
 import { authController } from '../controllers/auth.controller';
+import { accountController } from '../controllers/account.controller';
+import { authLimiter } from '../middleware/rateLimiter';
 import { 
   authenticate, 
   validateGuestMode, 
@@ -19,14 +21,14 @@ router.use(applyUserBasedRateLimit);
  * @desc Register new user
  * @access Public
  */
-router.post('/register', authController.register.bind(authController));
+router.post('/register', authLimiter, authController.register.bind(authController));
 
 /**
  * @route POST /api/auth/login
  * @desc Login user
  * @access Public
  */
-router.post('/login', authController.login.bind(authController));
+router.post('/login', authLimiter, authController.login.bind(authController));
 
 /**
  * @route POST /api/auth/guest
@@ -62,5 +64,17 @@ router.post('/logout', authenticate, authController.logout.bind(authController))
  * @access Private (authenticated users and guests)
  */
 router.get('/validate', authenticate, authController.validateToken.bind(authController));
+
+/** PUT /api/auth/profile - update display name (registered users) */
+router.put('/profile', authenticate, accountController.updateProfile.bind(accountController));
+
+/** POST /api/auth/change-password (registered users) */
+router.post('/change-password', authLimiter, authenticate, accountController.changePassword.bind(accountController));
+
+/** DELETE /api/auth/account - delete the account and all data (registered users) */
+router.delete('/account', authLimiter, authenticate, accountController.deleteAccount.bind(accountController));
+
+/** GET /api/auth/export - download all conversations and sub-chats */
+router.get('/export', authenticate, accountController.exportData.bind(accountController));
 
 export { router as authRoutes };

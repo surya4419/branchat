@@ -245,6 +245,17 @@ export class AuthController {
 
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : 'Unknown error';
+      if (errorMessage === 'User not found') {
+        res.status(401).json({
+          success: false,
+          error: {
+            code: 'USER_NOT_FOUND',
+            message: 'This account no longer exists',
+            timestamp: new Date().toISOString(),
+          },
+        } as ApiResponse);
+        return;
+      }
       logger.error('Get profile failed', { error: errorMessage });
 
       res.status(500).json({

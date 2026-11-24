@@ -1,6 +1,18 @@
 import { Request, Response } from 'express';
 import { documentService } from '../services/document.service';
 import { logger } from '../utils/logger';
+import { findOwnedConversation } from '../services/conversation.service';
+import * as fs from 'fs-extra';
+
+/** Respond 404 and return false unless the conversation belongs to the requesting user. */
+async function ownsConversation(req: Request, res: Response, conversationId: unknown): Promise<boolean> {
+  const userId = req.user?.userId;
+  if (!userId || typeof conversationId !== 'string' || !(await findOwnedConversation(conversationId, userId))) {
+    res.status(404).json({ error: 'Conversation not found or access denied' });
+    return false;
+  }
+  return true;
+}
 
 export class DocumentController {
   /**
@@ -15,11 +27,16 @@ export class DocumentController {
 
       const { conversationId } = req.body;
       if (!conversationId) {
+        await fs.remove(req.file.path).catch(() => {});
         res.status(400).json({ error: 'conversationId is required' });
         return;
       }
+      if (!(await ownsConversation(req, res, conversationId))) {
+        await fs.remove(req.file.path).catch(() => {});
+        return;
+      }
 
-      const userId = req.user?.userId || 'guest';
+      const userId = req.user!.userId as string;
       
       logger.info('Processing uploaded file', {
         filename: req.file.originalname,
@@ -83,8 +100,9 @@ export class DocumentController {
         res.status(400).json({ error: 'conversationId is required' });
         return;
       }
+      if (!(await ownsConversation(req, res, conversationId))) return;
 
-      const results = await documentService.searchDocuments(query, conversationId, topK);
+      const results = await documentService.searchDocuments(String(query), conversationId, Math.min(20, Number(topK) || 5));
 
       logger.info('Document search completed', {
         conversationId,
@@ -129,6 +147,8 @@ export class DocumentController {
         res.status(400).json({ error: 'conversationId is required' });
         return;
       }
+
+      if (!(await ownsConversation(req, res, conversationId))) return;
 
       const documents = await documentService.getConversationDocuments(conversationId);
 
@@ -202,6 +222,8 @@ export class DocumentController {
         res.status(400).json({ error: 'conversationId is required' });
         return;
       }
+
+      if (!(await ownsConversation(req, res, conversationId))) return;
 
       await documentService.clearConversationDocuments(conversationId);
 

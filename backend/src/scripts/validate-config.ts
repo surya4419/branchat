@@ -1,30 +1,15 @@
-#!/usr/bin/env ts-node
-
+/**
+ * Prints the configuration the backend will run with and exits non-zero if it is invalid.
+ * Usage: npm run validate
+ */
 import { config } from '../config/environment';
-import { logger } from '../utils/logger';
 
-console.log('🔧 Validating configuration...\n');
-
-try {
-  // Test configuration loading
-  console.log('✅ Environment:', config.env);
-  console.log('✅ Port:', config.port);
-  console.log('✅ CORS Origin:', config.cors.origin);
-  console.log('✅ Guest Mode:', config.guest.allowed ? 'Enabled' : 'Disabled');
-  console.log('✅ Log Level:', config.logging.level);
-  console.log('✅ Rate Limit:', `${config.rateLimit.maxRequests} requests per ${config.rateLimit.windowMs}ms`);
-  
-  // Test logger
-  logger.info('Logger test successful');
-  
-  console.log('\n🎉 Configuration validation successful!');
-  console.log('\nNext steps:');
-  console.log('1. Copy .env.example to .env and fill in your actual values');
-  console.log('2. Set up MongoDB and Elastic Search');
-  console.log('3. Add your Gemini API key');
-  console.log('4. Run: npm run dev');
-  
-} catch (error) {
-  console.error('❌ Configuration validation failed:', error);
-  process.exit(1);
-}
+console.log('Configuration is valid.\n');
+console.log('Environment:   ', config.env);
+console.log('Port:          ', config.port);
+console.log('CORS origin:   ', config.cors.origin);
+console.log('Guest mode:    ', config.guest.allowed ? 'enabled' : 'disabled');
+console.log('Gemini model:  ', config.gemini.model);
+console.log('Embeddings:    ', `${config.gemini.embeddingModel} (${config.gemini.embeddingDimensions} dimensions)`);
+console.log('Elasticsearch: ', config.elastic.url ?? 'not configured (memory is stored and searched in MongoDB)');
+console.log('Admin API:     ', config.admin.apiKey ? 'enabled' : 'disabled (set ADMIN_API_KEY to enable)');

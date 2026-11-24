@@ -1,48 +1,44 @@
 import { Router } from 'express';
+import { body, param, query } from 'express-validator';
 import { memoryController } from '../controllers/memory.controller';
-import { 
-  authenticate, 
-  validateGuestMode, 
-  applyUserBasedRateLimit 
-} from '../middleware/auth.middleware';
+import { authenticate, validateGuestMode, applyUserBasedRateLimit } from '../middleware/auth.middleware';
+import { validationMiddleware } from '../middleware/validation.middleware';
 
 const router = Router();
 
-// Apply guest mode validation to all routes
 router.use(validateGuestMode);
-
-// Apply user-based rate limiting
+router.use(authenticate);
 router.use(applyUserBasedRateLimit);
 
-// All memory routes require authentication
-router.use(authenticate);
+/** POST /api/memory/retrieve - semantic search over the user's memories */
+router.post(
+  '/retrieve',
+  [
+    body('query').isString().trim().isLength({ min: 1, max: 2000 }),
+    body('topK').optional().isInt({ min: 1, max: 20 }),
+    body('excludeConversationId').optional().isMongoId(),
+  ],
+  validationMiddleware,
+  memoryController.retrieveMemories.bind(memoryController)
+);
 
-/**
- * @route POST /api/memory/retrieve
- * @desc Retrieve memories using semantic or text search
- * @access Private (authenticated users only, not guests, requires memory opt-in)
- */
-router.post('/retrieve', memoryController.retrieveMemories.bind(memoryController));
+/** GET /api/memory/list - the user's memories, newest first */
+router.get(
+  '/list',
+  [query('page').optional().isInt({ min: 1 }), query('limit').optional().isInt({ min: 1, max: 50 })],
+  validationMiddleware,
+  memoryController.listMemories.bind(memoryController)
+);
 
-/**
- * @route GET /api/memory/list
- * @desc List user's memories with pagination
- * @access Private (authenticated users only, not guests, requires memory opt-in)
- */
-router.get('/list', memoryController.listMemories.bind(memoryController));
-
-/**
- * @route POST /api/memory/:id/delete
- * @desc Delete a specific memory entry
- * @access Private (authenticated users only, not guests, requires memory opt-in)
- */
-router.post('/:id/delete', memoryController.deleteMemory.bind(memoryController));
-
-/**
- * @route GET /api/memory/status
- * @desc Get memory service status and user statistics
- * @access Private (authenticated users and guests)
- */
+/** GET /api/memory/status */
 router.get('/status', memoryController.getMemoryStatus.bind(memoryController));
+
+/** DELETE /api/memory/:id */
+router.delete(
+  '/:id',
+  [param('id').isMongoId()],
+  validationMiddleware,
+  memoryController.deleteMemory.bind(memoryController)
+);
 
 export { router as memoryRoutes };

@@ -1,460 +1,381 @@
+import mongoose from 'mongoose';
 import { Message } from '../models/Message';
-import { Conversation } from '../models/Conversation';
+import { Conversation, IConversation } from '../models/Conversation';
 import { llmService } from './llm.service';
+import { memoryService } from './memory.service';
+import { documentService } from './document.service';
 import { logger } from '../utils/logger';
 import { LLMMessage } from '../types';
-import mongoose from 'mongoose';
+import { cosineSimilarity, truncate } from '../utils/text';
+import { toUserQueryId } from '../utils/ids';
 
-// Smart context limits configuration
-const CONTEXT_LIMITS = {
-  recentMessages: 10,           // Always include last 10 messages
-  semanticSearchResults: 5,     // Top 5 semantically similar messages
-  subChatHistories: 5,          // Most recent 5 SubChat summaries
-  previousConversations: 3,     // When enabled, include 3 previous conversations
-  documentChunks: 5,            // Relevant document chunks
-  maxTotalTokens: 8000,         // Hard token limit for context
-  semanticThreshold: 0.7,       // Minimum similarity score
-  embeddingBatchSize: 10,       // Process embeddings in batches
+const LIMITS = {
+  historyMessages: 40, // recent user/assistant messages sent to the model
+  memoryHits: 5, // merged sub-chat memories from other conversations
+  pastMessageHits: 6, // semantically similar messages from other conversations
+  pastMessageScan: 500, // how many embedded past messages to rank
+  pastMessageThreshold: 0.55,
+  recentConversations: 3, // always-on digest of the latest other conversations
+  documentChunks: 5,
+  subchatHistoryMessages: 30,
 };
 
-interface ContextOptions {
-  includeSemanticSearch?: boolean;
-  includeSubChats?: boolean;
-  includePreviousKnowledge?: boolean;
-  includeDocuments?: boolean;
-  maxTokens?: number;
+export const BASE_SYSTEM_PROMPT = `You are BranChat, an AI assistant. When asked who you are, say you are BranChat.
+You can see the full conversation history provided to you. Use it to stay consistent, refer back to earlier topics, and build on previous answers.
+Format answers in Markdown when it helps readability.`;
+
+export interface UserScope {
+  userId: string;
+  isGuest: boolean;
+  memoryOptIn: boolean;
 }
 
-interface ContextResult {
-  messages: LLMMessage[];
-  metadata: {
-    recentMessageCount: number;
-    semanticMessageCount: number;
-    subChatCount: number;
-    previousConversationCount: number;
-    estimatedTokens: number;
-    truncated: boolean;
+export interface BuiltPrompt {
+  systemPrompt: string;
+  /** True when the user asked to answer every question in an uploaded document. */
+  answerAllQuestions: boolean;
+  meta: {
+    subchatSummaries: number;
+    memories: number;
+    pastMessages: number;
+    documents: boolean;
   };
 }
 
+const ANSWER_ALL_REGEX = /answer.*question|give.*answer|provide.*answer|solve.*question/i;
+
 export class ContextService {
-  /**
-   * Build optimized context for a conversation with smart limits
-   */
-  async buildOptimizedContext(
-    conversationId: string,
-    currentMessage: string,
-    options: ContextOptions = {}
-  ): Promise<ContextResult> {
-    const {
-      includeSemanticSearch = true,
-      includeSubChats = true,
-      includePreviousKnowledge = false,
-      includeDocuments = false,
-      maxTokens = CONTEXT_LIMITS.maxTotalTokens,
-    } = options;
-
-    logger.info('Building optimized context', {
+  /** Recent user/assistant messages in chronological order (system messages excluded). */
+  async getHistory(conversationId: string, limit = LIMITS.historyMessages): Promise<LLMMessage[]> {
+    const messages = await Message.find({
       conversationId,
-      messageLength: currentMessage.length,
-      options,
-    });
-
-    const contextMessages: LLMMessage[] = [];
-    let estimatedTokens = 0;
-    const metadata = {
-      recentMessageCount: 0,
-      semanticMessageCount: 0,
-      subChatCount: 0,
-      previousConversationCount: 0,
-      estimatedTokens: 0,
-      truncated: false,
-    };
-
-    // Priority 1: Recent messages (always included)
-    const recentMessages = await this.getRecentMessages(
-      conversationId,
-      CONTEXT_LIMITS.recentMessages
-    );
-    
-    for (const msg of recentMessages) {
-      // Skip SubChat summary system messages (they'll be included separately if needed)
-      if (msg.role === 'system' && msg.content.includes('[SUBCHAT_SUMMARY]')) {
-        continue;
-      }
-      
-      contextMessages.push({
-        role: msg.role as 'user' | 'assistant' | 'system',
-        content: msg.content,
-      });
-      estimatedTokens += this.estimateTokens(msg.content);
-      metadata.recentMessageCount++;
-    }
-
-    logger.info('Added recent messages', {
-      count: metadata.recentMessageCount,
-      tokens: estimatedTokens,
-    });
-
-    // Priority 2: Semantically similar messages (if enabled and space available)
-    if (includeSemanticSearch && estimatedTokens < maxTokens * 0.5) {
-      try {
-        const similarMessages = await this.getSemanticallySimilarMessages(
-          conversationId,
-          currentMessage,
-          CONTEXT_LIMITS.semanticSearchResults
-        );
-
-        // Filter out messages already in recent context
-        const recentIds = new Set(recentMessages.map(m => m.id));
-        const uniqueSimilar = similarMessages.filter(m => !recentIds.has(m.id));
-
-        for (const msg of uniqueSimilar) {
-          if (estimatedTokens >= maxTokens * 0.6) break;
-          
-          // Skip SubChat summary system messages
-          if (msg.role === 'system' && msg.content.includes('[SUBCHAT_SUMMARY]')) {
-            continue;
-          }
-
-          contextMessages.push({
-            role: msg.role as 'user' | 'assistant' | 'system',
-            content: msg.content,
-          });
-          estimatedTokens += this.estimateTokens(msg.content);
-          metadata.semanticMessageCount++;
-        }
-
-        logger.info('Added semantically similar messages', {
-          count: metadata.semanticMessageCount,
-          tokens: estimatedTokens,
-        });
-      } catch (error) {
-        logger.warn('Failed to get semantically similar messages', { error });
-      }
-    }
-
-    // Priority 3: SubChat histories (if enabled and space available)
-    if (includeSubChats && estimatedTokens < maxTokens * 0.7) {
-      try {
-        const subChatContext = await this.getSubChatContext(
-          conversationId,
-          CONTEXT_LIMITS.subChatHistories
-        );
-
-        if (subChatContext) {
-          const subChatTokens = this.estimateTokens(subChatContext);
-          if (estimatedTokens + subChatTokens < maxTokens * 0.8) {
-            contextMessages.push({
-              role: 'system',
-              content: subChatContext,
-            });
-            estimatedTokens += subChatTokens;
-            metadata.subChatCount = CONTEXT_LIMITS.subChatHistories;
-          }
-        }
-
-        logger.info('Added SubChat context', {
-          count: metadata.subChatCount,
-          tokens: estimatedTokens,
-        });
-      } catch (error) {
-        logger.warn('Failed to get SubChat context', { error });
-      }
-    }
-
-    // Priority 4: Previous knowledge (if enabled and space available)
-    if (includePreviousKnowledge && estimatedTokens < maxTokens * 0.85) {
-      try {
-        const previousContext = await this.getPreviousKnowledgeContext(
-          conversationId,
-          currentMessage,
-          CONTEXT_LIMITS.previousConversations
-        );
-
-        if (previousContext) {
-          const prevTokens = this.estimateTokens(previousContext);
-          if (estimatedTokens + prevTokens < maxTokens * 0.95) {
-            contextMessages.push({
-              role: 'system',
-              content: previousContext,
-            });
-            estimatedTokens += prevTokens;
-            metadata.previousConversationCount = CONTEXT_LIMITS.previousConversations;
-          }
-        }
-
-        logger.info('Added previous knowledge context', {
-          count: metadata.previousConversationCount,
-          tokens: estimatedTokens,
-        });
-      } catch (error) {
-        logger.warn('Failed to get previous knowledge context', { error });
-      }
-    }
-
-    metadata.estimatedTokens = estimatedTokens;
-    metadata.truncated = estimatedTokens >= maxTokens;
-
-    logger.info('Context building complete', metadata);
-
-    return {
-      messages: contextMessages,
-      metadata,
-    };
-  }
-
-  /**
-   * Get recent messages from conversation
-   */
-  private async getRecentMessages(
-    conversationId: string,
-    limit: number
-  ): Promise<any[]> {
-    return await Message.find({ conversationId })
+      role: { $in: ['user', 'assistant'] },
+    })
       .sort({ createdAt: -1 })
       .limit(limit)
-      .lean()
-      .then(messages => messages.reverse()); // Return in chronological order
+      .lean();
+
+    return messages.reverse().map((m) => ({ role: m.role as 'user' | 'assistant', content: m.content }));
   }
 
   /**
-   * Get semantically similar messages using embeddings
+   * Summaries of sub-chats merged into this conversation with context saved.
+   * Stored as system messages in the conversation so every later turn can see them.
    */
-  private async getSemanticallySimilarMessages(
-    conversationId: string,
-    query: string,
-    limit: number
-  ): Promise<any[]> {
-    try {
-      // Generate embedding for the query
-      const queryEmbedding = await llmService.createEmbedding(query);
+  async getMergedSubchatContext(conversationId: string): Promise<{ text: string | null; count: number }> {
+    const summaries = await Message.find({
+      conversationId,
+      role: 'system',
+      'metadata.kind': 'subchat_summary',
+    })
+      .sort({ createdAt: 1 })
+      .lean();
 
-      // Find similar messages
-      const similarMessages = await Message.findSimilarMessages(
-        conversationId,
-        queryEmbedding,
-        limit,
-        CONTEXT_LIMITS.semanticThreshold
-      );
+    if (summaries.length === 0) return { text: null, count: 0 };
 
-      return similarMessages;
-    } catch (error) {
-      logger.error('Semantic search failed', { error });
-      return [];
-    }
+    const body = summaries.map((m, i) => `${i + 1}. ${m.content}`).join('\n\n');
+    return {
+      count: summaries.length,
+      text: `SUB-CHAT CONTEXT: The user explored side topics in focused sub-chats and merged the results into this conversation. Treat these findings as part of what has been discussed:\n\n${body}`,
+    };
   }
 
   /**
-   * Get SubChat context from system messages (MongoDB only - single source of truth)
+   * Knowledge from the user's other conversations: long-term memories (merged
+   * sub-chat summaries, including artifacts), semantically similar past
+   * messages, and a short digest of the most recent conversations.
    */
-  private async getSubChatContext(
+  async getPreviousKnowledge(
+    scope: UserScope,
     conversationId: string,
-    limit: number
-  ): Promise<string | null> {
-    try {
-      // Load SubChat summaries from MongoDB system messages
-      const subChatMessages = await Message.find({
-        conversationId,
-        role: 'system',
-        content: { $regex: '\\[SUBCHAT_SUMMARY\\]' },
-      })
-        .sort({ createdAt: -1 })
-        .limit(limit)
-        .lean();
+    query: string
+  ): Promise<{ text: string | null; memories: number; pastMessages: number }> {
+    const sections: string[] = [];
+    let memories = 0;
+    let pastMessages = 0;
 
-      if (subChatMessages.length === 0) {
-        return null;
-      }
-
-      const contextSections = subChatMessages.map((msg, index) => {
-        const content = msg.content;
-        
-        // Parse SubChat data
-        const selectedTextMatch = content.match(/Selected Text: "([^"]+)"/);
-        const summaryMatch = content.match(/Summary: ([^\n]+)/);
-        const detailedMatch = content.match(/Detailed Summary: ([^\n]+(?:\n(?!Full Exchanges:|Question Count:|Merged At:)[^\n]+)*)/);
-        
-        const selectedText = selectedTextMatch ? selectedTextMatch[1] : 'General discussion';
-        const summary = summaryMatch ? summaryMatch[1] : 'Discussion occurred';
-        const detailed = detailedMatch ? detailedMatch[1].trim() : summary;
-
-        return `SubChat ${index + 1}: "${selectedText}"
-Summary: ${summary}
-Details: ${detailed}`;
+    // 1. Long-term memory
+    if (!scope.isGuest && scope.memoryOptIn) {
+      const hits = await memoryService.searchMemories(query, scope.userId, {
+        topK: LIMITS.memoryHits,
+        excludeConversationId: conversationId,
       });
-
-      return `SUBCHAT CONTEXT: You have ${subChatMessages.length} detailed SubChat discussion(s):
-
-${contextSections.join('\n\n')}
-
-Use this context to provide informed responses about these topics.`;
-    } catch (error) {
-      logger.error('Failed to get SubChat context', { error });
-      return null;
+      if (hits.length > 0) {
+        memories = hits.length;
+        const lines = hits.map((h, i) => {
+          const parts = [`${i + 1}. ${h.title ? `[${h.title}] ` : ''}${h.summary}`];
+          if (h.actions.length) parts.push(`   Decisions/actions: ${h.actions.join('; ')}`);
+          if (h.artifacts.length) parts.push(`   Artifacts: ${h.artifacts.join('; ')}`);
+          return parts.join('\n');
+        });
+        sections.push(`LONG-TERM MEMORY (from the user's earlier sub-chats):\n${lines.join('\n')}`);
+      }
     }
-  }
 
-  /**
-   * Get previous knowledge context from other conversations
-   */
-  private async getPreviousKnowledgeContext(
-    conversationId: string,
-    query: string,
-    limit: number
-  ): Promise<string | null> {
-    try {
-      // Get conversation to check user
-      const conversation = await Conversation.findById(conversationId);
-      if (!conversation) {
-        return null;
-      }
+    // 2. Semantically similar messages from other conversations
+    const otherConversations = await Conversation.find({
+      userId: toUserQueryId(scope.userId),
+      _id: { $ne: new mongoose.Types.ObjectId(conversationId) },
+    })
+      .sort({ lastMessageAt: -1 })
+      .select('_id title lastMessageAt')
+      .limit(200)
+      .lean();
 
-      // Find other conversations by the same user
-      const otherConversations = await Conversation.find({
-        userId: conversation.userId,
-        _id: { $ne: conversationId },
-      })
-        .sort({ updatedAt: -1 })
-        .limit(limit)
-        .lean();
-
-      if (otherConversations.length === 0) {
-        return null;
-      }
-
-      const contextSections: string[] = [];
-
-      for (const conv of otherConversations) {
-        // Get recent messages from this conversation
-        const messages = await Message.find({ conversationId: conv._id })
+    if (otherConversations.length > 0) {
+      const titleById = new Map(otherConversations.map((c) => [c._id.toString(), c.title]));
+      try {
+        const queryEmbedding = await llmService.createEmbedding(query);
+        const candidates = await Message.find({
+          conversationId: { $in: otherConversations.map((c) => c._id) },
+          role: { $in: ['user', 'assistant'] },
+          'embedding.0': { $exists: true },
+        })
+          .select('+embedding')
           .sort({ createdAt: -1 })
-          .limit(5)
+          .limit(LIMITS.pastMessageScan)
           .lean();
 
-        if (messages.length === 0) continue;
+        const ranked = candidates
+          .map((m) => ({ m, score: cosineSimilarity(queryEmbedding, m.embedding ?? []) }))
+          .filter((x) => x.score >= LIMITS.pastMessageThreshold)
+          .sort((a, b) => b.score - a.score)
+          .slice(0, LIMITS.pastMessageHits);
 
-        const exchanges = messages
+        if (ranked.length > 0) {
+          pastMessages = ranked.length;
+          const lines = ranked.map(
+            ({ m }) =>
+              `- (${titleById.get(m.conversationId.toString()) ?? 'Earlier chat'}) ${
+                m.role === 'user' ? 'User' : 'Assistant'
+              }: ${truncate(m.content, 600)}`
+          );
+          sections.push(`RELEVANT EARLIER MESSAGES:\n${lines.join('\n')}`);
+        }
+      } catch (error) {
+        logger.warn('Semantic search over past conversations failed', { error });
+      }
+
+      // 3. Digest of the latest conversations (helps with "what did we talk about?" questions)
+      const digests: string[] = [];
+      for (const conv of otherConversations.slice(0, LIMITS.recentConversations)) {
+        const recent = await Message.find({
+          conversationId: conv._id,
+          role: { $in: ['user', 'assistant'] },
+        })
+          .sort({ createdAt: -1 })
+          .limit(2)
+          .lean();
+        if (recent.length === 0) continue;
+        const lines = recent
           .reverse()
-          .filter(m => m.role !== 'system')
-          .slice(0, 4) // Max 2 Q&A pairs
-          .map(m => `${m.role === 'user' ? 'Q' : 'A'}: ${m.content.substring(0, 200)}${m.content.length > 200 ? '...' : ''}`)
-          .join('\n');
-
-        contextSections.push(`Previous Conversation: "${conv.title}"
-Date: ${new Date(conv.updatedAt).toLocaleDateString()}
-${exchanges}`);
-      }
-
-      if (contextSections.length === 0) {
-        return null;
-      }
-
-      return `PREVIOUS KNOWLEDGE: You have access to ${contextSections.length} previous conversation(s):
-
-${contextSections.join('\n\n---\n\n')}
-
-Use this information to provide contextually aware responses.`;
-    } catch (error) {
-      logger.error('Failed to get previous knowledge context', { error });
-      return null;
-    }
-  }
-
-  /**
-   * Generate and store embedding for a message
-   */
-  async generateAndStoreEmbedding(messageId: string): Promise<void> {
-    try {
-      const message = await Message.findById(messageId);
-      if (!message) {
-        logger.warn('Message not found for embedding generation', { messageId });
-        return;
-      }
-
-      // Skip system messages and very short messages
-      if (message.role === 'system' || message.content.length < 20) {
-        return;
-      }
-
-      // Generate embedding
-      const embedding = await llmService.createEmbedding(message.content);
-
-      // Store embedding
-      await Message.updateOne(
-        { _id: messageId },
-        { $set: { embedding } }
-      );
-
-      logger.info('Embedding generated and stored', {
-        messageId,
-        contentLength: message.content.length,
-        embeddingDimensions: embedding.length,
-      });
-    } catch (error) {
-      logger.error('Failed to generate embedding', { error, messageId });
-    }
-  }
-
-  /**
-   * Batch generate embeddings for existing messages
-   */
-  async batchGenerateEmbeddings(conversationId: string): Promise<void> {
-    try {
-      // Find messages without embeddings
-      const messages = await Message.find({
-        conversationId,
-        role: { $ne: 'system' },
-        embedding: { $exists: false },
-      })
-        .select('_id content')
-        .lean();
-
-      if (messages.length === 0) {
-        logger.info('No messages need embeddings', { conversationId });
-        return;
-      }
-
-      logger.info('Starting batch embedding generation', {
-        conversationId,
-        messageCount: messages.length,
-      });
-
-      // Process in batches to avoid overwhelming the API
-      for (let i = 0; i < messages.length; i += CONTEXT_LIMITS.embeddingBatchSize) {
-        const batch = messages.slice(i, i + CONTEXT_LIMITS.embeddingBatchSize);
-        
-        await Promise.all(
-          batch.map(msg => this.generateAndStoreEmbedding(msg._id.toString()))
+          .map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${truncate(m.content, 240)}`);
+        digests.push(
+          `"${conv.title}" (${new Date(conv.lastMessageAt).toLocaleDateString('en-US')})\n${lines.join('\n')}`
         );
+      }
+      if (digests.length > 0) {
+        sections.push(`RECENT CONVERSATIONS:\n${digests.join('\n---\n')}`);
+      }
+    }
 
-        logger.info('Batch processed', {
-          batch: Math.floor(i / CONTEXT_LIMITS.embeddingBatchSize) + 1,
-          processed: Math.min(i + CONTEXT_LIMITS.embeddingBatchSize, messages.length),
-          total: messages.length,
-        });
+    if (sections.length === 0) return { text: null, memories, pastMessages };
 
-        // Small delay between batches
-        if (i + CONTEXT_LIMITS.embeddingBatchSize < messages.length) {
-          await new Promise(resolve => setTimeout(resolve, 1000));
+    return {
+      memories,
+      pastMessages,
+      text: `PREVIOUS KNOWLEDGE: The user chose to let this chat draw on their earlier conversations. Use the information below when it is relevant, and say so when you rely on it. Ignore it when it is not relevant.\n\n${sections.join('\n\n')}`,
+    };
+  }
+
+  /** Context from uploaded documents for this conversation (or all of the user's, with previous knowledge). */
+  async getDocumentContext(
+    conversation: IConversation,
+    userId: string,
+    query: string,
+    isFirstMessage: boolean
+  ): Promise<{ text: string | null; answerAllQuestions: boolean }> {
+    try {
+      const conversationId = conversation.id as string;
+      const docs = await documentService.getConversationDocuments(conversationId);
+      const answerAll = ANSWER_ALL_REGEX.test(query);
+
+      if (docs.length > 0) {
+        const latest = docs[docs.length - 1];
+
+        if (answerAll) {
+          return {
+            answerAllQuestions: true,
+            text: `DOCUMENT CONTEXT: The user uploaded a document containing questions and wants every question answered.\n\n[Document: ${latest.filename}]\n${latest.extractedText}\n\nInstructions: identify every question in the document, answer each one in order using your own knowledge (format "Question N: ... / Answer: ..."), do not skip any, and finish by confirming how many questions you answered.`,
+          };
+        }
+
+        if (isFirstMessage) {
+          return {
+            answerAllQuestions: false,
+            text: `DOCUMENT CONTEXT: The user uploaded "${latest.filename}". Full content:\n\n${latest.extractedText}`,
+          };
+        }
+
+        const chunks = await documentService.searchDocuments(query, conversationId, LIMITS.documentChunks);
+        if (chunks.length > 0) {
+          const body = chunks.map((c, i) => `[Document ${i + 1}: ${c.filename}]\n${c.content}`).join('\n\n---\n\n');
+          return {
+            answerAllQuestions: false,
+            text: `DOCUMENT CONTEXT: Relevant content from the user's uploaded documents:\n\n${body}`,
+          };
+        }
+        return {
+          answerAllQuestions: false,
+          text: `DOCUMENT CONTEXT: The user uploaded "${latest.filename}". Preview:\n\n${truncate(latest.extractedText, 2000)}`,
+        };
+      }
+
+      if (conversation.usePreviousKnowledge) {
+        const chunks = await documentService.searchAllUserDocuments(query, userId, LIMITS.documentChunks);
+        if (chunks.length > 0) {
+          const body = chunks.map((c, i) => `[Document ${i + 1}: ${c.filename}]\n${c.content}`).join('\n\n---\n\n');
+          return {
+            answerAllQuestions: false,
+            text: `DOCUMENT CONTEXT (from documents uploaded in earlier conversations):\n\n${body}`,
+          };
         }
       }
-
-      logger.info('Batch embedding generation complete', {
-        conversationId,
-        totalProcessed: messages.length,
-      });
     } catch (error) {
-      logger.error('Batch embedding generation failed', { error, conversationId });
+      logger.warn('Failed to build document context', { error });
     }
+    return { text: null, answerAllQuestions: false };
   }
 
-  /**
-   * Estimate token count for text
-   */
-  private estimateTokens(text: string): number {
-    // Rough estimation: 1 token ≈ 4 characters
-    return Math.ceil(text.length / 4);
+  /** System prompt for a normal chat turn. */
+  async buildChatPrompt(
+    conversation: IConversation,
+    scope: UserScope,
+    query: string,
+    isFirstMessage: boolean
+  ): Promise<BuiltPrompt> {
+    const conversationId = conversation.id as string;
+    const parts: string[] = [BASE_SYSTEM_PROMPT];
+    const meta = { subchatSummaries: 0, memories: 0, pastMessages: 0, documents: false };
+
+    const merged = await this.getMergedSubchatContext(conversationId);
+    if (merged.text) {
+      parts.push(merged.text);
+      meta.subchatSummaries = merged.count;
+    }
+
+    if (conversation.usePreviousKnowledge) {
+      const previous = await this.getPreviousKnowledge(scope, conversationId, query);
+      if (previous.text) parts.push(previous.text);
+      meta.memories = previous.memories;
+      meta.pastMessages = previous.pastMessages;
+    } else {
+      parts.push('This is a fresh chat. Answer using only this conversation and general knowledge.');
+    }
+
+    const docs = await this.getDocumentContext(conversation, scope.userId, query, isFirstMessage);
+    if (docs.text) {
+      parts.push(docs.text);
+      meta.documents = true;
+    }
+
+    return { systemPrompt: parts.join('\n\n'), answerAllQuestions: docs.answerAllQuestions, meta };
+  }
+
+  /** System prompt for a sub-chat branched from a message in a conversation. */
+  async buildSubchatPrompt(params: {
+    conversation: IConversation;
+    scope: UserScope;
+    selectedText?: string;
+    parentMessageId?: string;
+    query: string;
+  }): Promise<BuiltPrompt> {
+    const { conversation, scope, selectedText, parentMessageId, query } = params;
+    const conversationId = conversation.id as string;
+    const meta = { subchatSummaries: 0, memories: 0, pastMessages: 0, documents: false };
+    const parts: string[] = [
+      `${BASE_SYSTEM_PROMPT}\n\nYou are now in a focused SUB-CHAT. The user branched off from the main conversation to explore one point in depth. Stay focused on that point, go deeper than the main answer did, and keep answers clear and well organised.`,
+    ];
+
+    if (parentMessageId && mongoose.Types.ObjectId.isValid(parentMessageId)) {
+      const parent = await Message.findOne({ _id: parentMessageId, conversationId }).lean();
+      if (parent) {
+        parts.push(
+          `PARENT MESSAGE (${parent.role}) the sub-chat branched from:\n${truncate(parent.content, 6000)}`
+        );
+      }
+    }
+    if (selectedText) {
+      parts.push(`SELECTED TEXT the user wants to explore:\n"${truncate(selectedText, 4000)}"`);
+    }
+
+    const recent = await this.getHistory(conversationId, 8);
+    if (recent.length > 0) {
+      parts.push(
+        `RECENT MAIN CONVERSATION (for background):\n${recent
+          .map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${truncate(m.content, 800)}`)
+          .join('\n')}`
+      );
+    }
+
+    const merged = await this.getMergedSubchatContext(conversationId);
+    if (merged.text) {
+      parts.push(merged.text);
+      meta.subchatSummaries = merged.count;
+    }
+
+    if (conversation.usePreviousKnowledge) {
+      const previous = await this.getPreviousKnowledge(scope, conversationId, query);
+      if (previous.text) parts.push(previous.text);
+      meta.memories = previous.memories;
+      meta.pastMessages = previous.pastMessages;
+    }
+
+    const docs = await this.getDocumentContext(conversation, scope.userId, query, false);
+    if (docs.text) {
+      parts.push(docs.text);
+      meta.documents = true;
+    }
+
+    return { systemPrompt: parts.join('\n\n'), answerAllQuestions: docs.answerAllQuestions, meta };
+  }
+
+  get subchatHistoryLimit(): number {
+    return LIMITS.subchatHistoryMessages;
+  }
+
+  /** Generate and store an embedding for a message without blocking the request. */
+  scheduleEmbedding(messageId: string, content: string, role: string): void {
+    if (role === 'system' || content.length < 20) return;
+    setImmediate(async () => {
+      try {
+        const embedding = await llmService.createEmbedding(content);
+        await Message.updateOne({ _id: messageId }, { $set: { embedding } });
+      } catch (error) {
+        logger.warn('Failed to embed message', { messageId, error });
+      }
+    });
+  }
+
+  /** Embed all messages of a conversation that do not have an embedding yet. */
+  async batchGenerateEmbeddings(conversationId: string): Promise<void> {
+    const messages = await Message.find({
+      conversationId,
+      role: { $ne: 'system' },
+      embedding: { $exists: false },
+    })
+      .select('_id content role')
+      .lean();
+
+    for (const msg of messages) {
+      if (msg.content.length < 20) continue;
+      try {
+        const embedding = await llmService.createEmbedding(msg.content);
+        await Message.updateOne({ _id: msg._id }, { $set: { embedding } });
+      } catch (error) {
+        logger.warn('Failed to embed message during batch run', { messageId: msg._id, error });
+      }
+    }
   }
 }
 

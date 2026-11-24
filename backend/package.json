@@ -1,30 +1,28 @@
 {
-  "name": "subchat-mvp-backend",
+  "name": "branchat-backend",
   "version": "1.0.0",
-  "description": "SubChat MVP Backend API",
+  "description": "BranChat backend API",
   "main": "dist/server.js",
   "scripts": {
     "dev": "nodemon src/server.ts",
     "build": "tsc",
     "start": "node dist/server.js",
+    "test": "jest",
+    "test:coverage": "jest --coverage",
     "validate": "ts-node -r tsconfig-paths/register src/scripts/validate-config.ts",
-    "validate:system": "ts-node -r tsconfig-paths/register src/scripts/validate_system.ts",
-    "fix:document-index": "ts-node -r tsconfig-paths/register src/scripts/fix-document-index.ts"
+    "embeddings:backfill": "ts-node -r tsconfig-paths/register src/scripts/generate-embeddings.ts"
   },
   "dependencies": {
     "@elastic/elasticsearch": "^8.11.0",
-    "@google/generative-ai": "^0.24.1",
+    "@google/genai": "^3.6.1",
     "@types/bcryptjs": "^2.4.6",
     "@types/cors": "^2.8.19",
     "@types/express": "^4.17.21",
-    "@types/express-validator": "^2.20.33",
     "@types/fs-extra": "^11.0.4",
     "@types/jsonwebtoken": "^9.0.5",
     "@types/multer": "^2.0.0",
     "@types/node": "^20.10.0",
     "@types/pdf-parse": "^1.1.5",
-    "@types/uuid": "^10.0.0",
-    "axios": "^1.12.2",
     "bcryptjs": "^2.4.3",
     "cors": "^2.8.5",
     "dotenv": "^16.3.1",
@@ -43,10 +41,15 @@
     "ts-node": "^10.9.1",
     "tsconfig-paths": "^4.2.0",
     "typescript": "^5.3.2",
-    "uuid": "^13.0.0",
     "winston": "^3.11.0"
   },
   "devDependencies": {
-    "nodemon": "^3.0.2"
+    "@types/jest": "^30.0.0",
+    "@types/supertest": "^7.2.1",
+    "jest": "^30.5.2",
+    "mongodb-memory-server": "^11.4.0",
+    "nodemon": "^3.0.2",
+    "supertest": "^7.3.2",
+    "ts-jest": "^29.4.15"
   }
 }

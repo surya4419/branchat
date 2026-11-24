@@ -1,5 +1,5 @@
 import { Request, Response, NextFunction } from 'express';
-const { validationResult } = require('express-validator');
+import { validationResult } from 'express-validator';
 import { ApiResponse } from '../types';
 import { logger } from '../utils/logger';
 

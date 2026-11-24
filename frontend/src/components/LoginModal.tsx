@@ -14,8 +14,7 @@ export function LoginModal({ isOpen, onClose, requireLogin = false }: LoginModal
   const [name, setName] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
-  const [guestLoading, setGuestLoading] = useState(false);
-  const { signIn, signUp, createGuestSession } = useAuth();
+  const { signIn, signUp } = useAuth();
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -32,20 +31,6 @@ export function LoginModal({ isOpen, onClose, requireLogin = false }: LoginModal
       onClose();
     }
     setLoading(false);
-  };
-
-  const handleGuestMode = async () => {
-    setError('');
-    setGuestLoading(true);
-
-    const { error } = await createGuestSession();
-
-    if (error) {
-      setError(error.message);
-    } else {
-      onClose();
-    }
-    setGuestLoading(false);
   };
 
   const resetForm = () => {
@@ -95,7 +80,7 @@ export function LoginModal({ isOpen, onClose, requireLogin = false }: LoginModal
             {requireLogin ? 'Sign in required' : (isSignUp ? 'Create your account' : 'Welcome back')}
           </h2>
           <p className="text-gray-600 dark:text-gray-400">
-            {requireLogin ? 'Please sign in or create an account to use branchat' : (isSignUp ? 'Sign up to get started' : 'Sign in to continue')}
+            {requireLogin ? 'Sign in or create an account to keep your chats, memory and documents' : (isSignUp ? 'Sign up to get started' : 'Sign in to continue')}
           </p>
         </div>
 
@@ -158,30 +143,7 @@ export function LoginModal({ isOpen, onClose, requireLogin = false }: LoginModal
           </button>
         </form>
 
-        {/* Divider and Guest Mode */}
         <div className="mt-6 space-y-4">
-          <div className="relative">
-            <div className="absolute inset-0 flex items-center">
-              <div className="w-full border-t border-gray-300 dark:border-gray-600" />
-            </div>
-            <div className="relative flex justify-center text-sm">
-              <span className="px-2 bg-white dark:bg-[#343541] text-gray-500 dark:text-gray-400">
-                Or
-              </span>
-            </div>
-          </div>
-
-          {!requireLogin && (
-            <button
-              type="button"
-              onClick={handleGuestMode}
-              disabled={guestLoading}
-              className="w-full bg-gray-100 dark:bg-gray-700 hover:bg-gray-200 dark:hover:bg-gray-600 text-gray-900 dark:text-white font-medium py-2.5 rounded-md transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
-            >
-              {guestLoading ? 'Loading...' : 'Continue as Guest'}
-            </button>
-          )}
-
           <div className="text-center">
             <button
               type="button"

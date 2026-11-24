@@ -1,315 +1,232 @@
-import { useState, useEffect } from 'react';
-import { ArrowLeft, ChevronRight, Eye, CheckCircle, RotateCcw } from 'lucide-react';
+import { useState } from 'react';
+import { ArrowLeft, ChevronRight, Eye, CheckCircle, Trash2, GitMerge, MessageCircle } from 'lucide-react';
 import { BranChatMessageList } from './BranChatMessageList';
 import { BranChatComposer } from './BranChatComposer';
-import { Message } from '../../types';
+import type { Message, Subchat, SubchatMessage } from '../../types';
 
 interface BranChatSubChatProps {
-  isOpen: boolean;
+  subchat: Subchat;
+  parentMessage: Message | null;
+  messages: SubchatMessage[];
+  /** A reply is being generated. */
+  busy: boolean;
+  /** A merge request is in flight. */
+  merging: boolean;
   onClose: () => void;
-  messages: Message[];
-  parentMessageContent: string;
-  parentMessageId: string;
-  selectedText?: string;
-  onSendMessage: (content: string) => void;
-  onMerge: () => void;
-  onContinueWithoutMerge: () => void;
-  onContinueChat?: () => void;
-  isLoading: boolean;
-  isMerging: boolean;
-  isReadOnly?: boolean;
-  mergedSummary?: string;
-  conversationId?: string;
+  onSend: (content: string) => void;
+  /** saveContext=true keeps the findings in the parent chat and memory. false closes the sub-chat without keeping them. */
+  onMerge: (saveContext: boolean) => void;
+  onDiscard: () => void;
+  /** Reopen a merged sub-chat so it can be continued. */
+  onContinue: () => void;
 }
 
 export function BranChatSubChat({
-  isOpen,
-  onClose,
+  subchat,
+  parentMessage,
   messages,
-  parentMessageContent,
-  parentMessageId,
-  selectedText,
-  onSendMessage,
+  busy,
+  merging,
+  onClose,
+  onSend,
   onMerge,
-  onContinueWithoutMerge,
-  onContinueChat,
-  isLoading,
-  isMerging,
-  isReadOnly = false,
-  mergedSummary,
-  conversationId
+  onDiscard,
+  onContinue,
 }: BranChatSubChatProps) {
-  const [subChatTitle, setSubChatTitle] = useState('SubChat');
   const [showFullContext, setShowFullContext] = useState(false);
-  const [followUpText, setFollowUpText] = useState('');
   const [selectedContext, setSelectedContext] = useState('');
-  // Remove auto-summary generation - summary will be generated only when merging
+  const [followUpText, setFollowUpText] = useState('');
 
-  useEffect(() => {
-    // Auto-generate title from parent message
-    const words = parentMessageContent.split(' ').slice(0, 3);
-    const title = words.join(' ') + (words.length < parentMessageContent.split(' ').length ? '...' : '');
-    setSubChatTitle(`Clarify: ${title}`);
-  }, [parentMessageContent]);
+  const isMerged = subchat.status === 'resolved';
+  const parentContent = parentMessage?.content ?? '';
+  const selectedText = subchat.selectedText;
+  const title = `Sub-chat: ${(selectedText || parentContent || subchat.title).replace(/\s+/g, ' ').slice(0, 40)}${
+    (selectedText || parentContent).length > 40 ? '...' : ''
+  }`;
 
-  // Remove automatic merge options - only show when user explicitly requests
-
-  if (!isOpen) return null;
-
-  // Handle follow-up by pre-filling the composer with selected text
-  const handleAskFollowUp = (messageId: string, selectedText?: string) => {
-    if (selectedText) {
-      // Set the selected text as context and clear the input for user's question
-      setSelectedContext(selectedText);
+  const handleAskFollowUp = (_messageId: string, text?: string) => {
+    if (text) {
+      setSelectedContext(text);
       setFollowUpText('');
     } else {
-      const message = messages.find(m => m.id === messageId);
-      if (message) {
-        // Prefill composer with follow-up context
-        setFollowUpText('Follow-up: ');
-        setSelectedContext('');
-      }
+      setFollowUpText('Follow-up: ');
     }
-  };
-
-  const handleClearContext = () => {
-    setSelectedContext('');
-    setFollowUpText('');
-  };
-
-  const handleOpenSubChat = () => {
-    // Sub-chats within sub-chats could be supported but keeping it simple for now
-  };
-
-  const handleMergeClick = () => {
-    onMerge();
-  };
-
-  const handleContinueWithoutMergeClick = () => {
-    onContinueWithoutMerge();
   };
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-6">
-      {/* Backdrop overlay */}
-      <div 
-        className="absolute inset-0 bg-black/40 backdrop-blur-sm transition-opacity duration-300"
-        onClick={onClose}
-      />
-      
-      {/* SubChat Panel - Professional Card Design */}
-      <div className="relative w-full max-w-5xl h-[90vh] bg-white dark:bg-gray-900 rounded-2xl shadow-2xl transform transition-all duration-300 ease-out scale-100 border border-gray-200 dark:border-gray-700" 
-           style={{
-             boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.3), 0 0 0 1px rgba(255, 255, 255, 0.05)'
-           }}>
+      <div className="absolute inset-0 bg-black/40 backdrop-blur-sm" onClick={onClose} />
+
+      <div className="relative w-full max-w-5xl h-[90vh] bg-white dark:bg-gray-900 rounded-2xl shadow-2xl border border-gray-200 dark:border-gray-700">
         <div className="flex flex-col h-full rounded-2xl overflow-hidden">
-          {/* Header with breadcrumb - Professional */}
-          <div className="flex items-center justify-between px-6 py-4 border-b border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800 rounded-t-2xl">
-            <div className="flex items-center gap-3">
+          <div className="flex items-center justify-between px-6 py-4 border-b border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800">
+            <div className="flex items-center gap-3 min-w-0">
               <button
                 onClick={onClose}
-                className="flex items-center gap-2 px-3 py-2 rounded-lg hover:bg-gray-100 dark:hover:bg-gray-700 transition-colors text-gray-700 dark:text-gray-300 text-sm font-medium"
-                title="Back to main chat"
+                className="flex items-center gap-2 px-3 py-2 rounded-lg hover:bg-gray-100 dark:hover:bg-gray-700 transition-colors text-gray-700 dark:text-gray-300 text-sm font-medium flex-shrink-0"
+                title="Back to the main chat. An unmerged sub-chat stays available under its message."
               >
                 <ArrowLeft size={16} />
                 <span>Back to Chat</span>
               </button>
-              <ChevronRight size={16} className="text-gray-400 dark:text-gray-500" />
-              <div className="flex items-center gap-3">
-                <h2 className="text-gray-900 dark:text-white font-semibold text-lg">
-                  {subChatTitle}
-                </h2>
-                {isReadOnly && (
-                  <span className="px-2 py-1 bg-blue-100 dark:bg-blue-900/30 text-blue-700 dark:text-blue-300 text-xs font-medium rounded-full">
-                    Read-only
-                  </span>
-                )}
-              </div>
+              <ChevronRight size={16} className="text-gray-400 dark:text-gray-500 flex-shrink-0" />
+              <h2 className="text-gray-900 dark:text-white font-semibold text-lg truncate">{title}</h2>
+              {isMerged && (
+                <span className="px-2 py-1 bg-blue-100 dark:bg-blue-900/30 text-blue-700 dark:text-blue-300 text-xs font-medium rounded-full flex-shrink-0">
+                  Read-only
+                </span>
+              )}
             </div>
 
-            {/* SubChat badge */}
-            <div className="flex items-center gap-3">
-              <div className="px-3 py-1.5 bg-blue-600 text-white text-sm font-medium rounded-lg shadow-sm">
-                SubChat
-              </div>
-              <span className="text-sm text-gray-500 dark:text-gray-400 font-mono">
-                #{parentMessageId.slice(-6)}
-              </span>
-            </div>
+            {!isMerged && (
+              <button
+                onClick={onDiscard}
+                disabled={merging || busy}
+                className="flex items-center gap-2 px-3 py-2 rounded-lg text-sm text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-900/20 transition-colors disabled:opacity-50"
+                title="Discard this sub-chat. Nothing is added to the main chat or memory."
+              >
+                <Trash2 size={16} />
+                Discard
+              </button>
+            )}
           </div>
 
-          {/* Messages - Professional styling with scrollable context */}
-          <div className="flex-1 overflow-y-auto relative">
-            <div className="relative h-full overflow-y-auto bg-white dark:bg-gray-900">
-              {/* Context Banner - Now scrollable with content */}
-              <div className="px-6 py-4 border-b border-gray-200 dark:border-gray-700 bg-blue-50 dark:bg-blue-900/10">
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  {/* Selected Text - Left Side */}
-                  {selectedText && (
-                    <div className="bg-white dark:bg-gray-800 rounded-xl p-4 border border-gray-200 dark:border-gray-600 shadow-sm">
-                      <div className="flex items-center gap-2 mb-2">
-                        <div className="w-2 h-2 bg-blue-500 rounded-full"></div>
-                        <span className="text-sm font-semibold text-blue-600 dark:text-blue-400">Selected Text</span>
-                      </div>
-                      <p className="text-sm text-gray-700 dark:text-gray-300 leading-relaxed">
-                        "{(() => {
-                          const words = selectedText.split(' ');
-                          if (words.length <= 8) return selectedText;
-                          return words.slice(0, 8).join(' ') + '...';
-                        })()}"
-                      </p>
-                    </div>
-                  )}
-                  
-                  {/* Message Context - Right Side */}
+          <div className="flex-1 overflow-y-auto bg-white dark:bg-gray-900">
+            <div className="px-6 py-4 border-b border-gray-200 dark:border-gray-700 bg-blue-50 dark:bg-blue-900/10">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {selectedText && (
                   <div className="bg-white dark:bg-gray-800 rounded-xl p-4 border border-gray-200 dark:border-gray-600 shadow-sm">
-                    <div className="flex items-center justify-between mb-2">
-                      <div className="flex items-center gap-2">
-                        <div className="w-2 h-2 bg-green-500 rounded-full"></div>
-                        <span className="text-sm font-semibold text-green-600 dark:text-green-400">Message Context</span>
-                      </div>
-                      {parentMessageContent.length > 60 && (
-                        <button
-                          onClick={() => setShowFullContext(!showFullContext)}
-                          className="text-sm text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 transition-colors flex items-center gap-1"
-                        >
-                          <Eye size={14} />
-                          {showFullContext ? 'Less' : 'More'}
-                        </button>
-                      )}
+                    <div className="flex items-center gap-2 mb-2">
+                      <div className="w-2 h-2 bg-blue-500 rounded-full"></div>
+                      <span className="text-sm font-semibold text-blue-600 dark:text-blue-400">Selected text</span>
                     </div>
-                    <p className="text-sm text-gray-700 dark:text-gray-300 leading-relaxed">
-                      {showFullContext 
-                        ? parentMessageContent 
-                        : parentMessageContent.length > 60 
-                          ? parentMessageContent.substring(0, 60) + '...' 
-                          : parentMessageContent
-                      }
+                    <p className="text-sm text-gray-700 dark:text-gray-300 leading-relaxed line-clamp-4">
+                      "{selectedText}"
                     </p>
                   </div>
-                </div>
-              </div>
+                )}
 
-              {/* Messages List - Now below the scrollable context */}
-              <div className="px-4 py-2">
-                <BranChatMessageList
-                  messages={messages}
-                  isLoading={isLoading}
-                  onAskFollowUp={handleAskFollowUp}
-                  onOpenSubChat={handleOpenSubChat}
-                />
-              </div>
-            </div>
-          </div>
-
-          {/* Read-only merged summary display - Professional */}
-          {isReadOnly && mergedSummary && (
-            <div className="border-t border-gray-200 dark:border-gray-700 bg-green-50 dark:bg-green-900/10">
-              <div className="px-6 py-4">
-                <div className="max-w-4xl mx-auto">
-                  <div className="flex items-center justify-between mb-3">
-                    <div className="flex items-center gap-3">
-                      <CheckCircle size={20} className="text-green-600 dark:text-green-400" />
-                      <h3 className="text-lg font-semibold text-gray-900 dark:text-white">
-                        Merged SubChat Summary
-                      </h3>
+                <div className="bg-white dark:bg-gray-800 rounded-xl p-4 border border-gray-200 dark:border-gray-600 shadow-sm">
+                  <div className="flex items-center justify-between mb-2">
+                    <div className="flex items-center gap-2">
+                      <div className="w-2 h-2 bg-green-500 rounded-full"></div>
+                      <span className="text-sm font-semibold text-green-600 dark:text-green-400">Message context</span>
                     </div>
-                    {onContinueChat && (
+                    {parentContent.length > 120 && (
                       <button
-                        onClick={onContinueChat}
-                        className="flex items-center gap-2 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white transition-all duration-200 text-sm font-medium shadow-md hover:shadow-lg"
-                        title="Continue this conversation"
+                        onClick={() => setShowFullContext(!showFullContext)}
+                        className="text-sm text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 transition-colors flex items-center gap-1"
                       >
-                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                          <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
-                        </svg>
-                        Continue Chat
+                        <Eye size={14} />
+                        {showFullContext ? 'Less' : 'More'}
                       </button>
                     )}
                   </div>
-                  <div className="bg-white dark:bg-gray-800 rounded-xl p-4 border border-gray-200 dark:border-gray-600 shadow-sm">
-                    <p className="text-sm text-gray-700 dark:text-gray-300 leading-relaxed">
-                      {mergedSummary}
-                    </p>
+                  <p className="text-sm text-gray-700 dark:text-gray-300 leading-relaxed whitespace-pre-wrap">
+                    {showFullContext || parentContent.length <= 120 ? parentContent : `${parentContent.slice(0, 120)}...`}
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            <div className="px-4 py-2">
+              {messages.length === 0 ? (
+                <p className="text-center text-sm text-gray-500 dark:text-gray-400 py-10">
+                  Ask anything about the selected text. The main chat stays clean until you merge.
+                </p>
+              ) : (
+                <BranChatMessageList messages={messages} onAskFollowUp={handleAskFollowUp} />
+              )}
+            </div>
+          </div>
+
+          {isMerged && (
+            <div className="border-t border-gray-200 dark:border-gray-700 bg-green-50 dark:bg-green-900/10 px-6 py-4">
+              <div className="max-w-4xl mx-auto">
+                <div className="flex items-center justify-between mb-3">
+                  <div className="flex items-center gap-3">
+                    <CheckCircle size={20} className="text-green-600 dark:text-green-400" />
+                    <h3 className="text-lg font-semibold text-gray-900 dark:text-white">
+                      {subchat.contextSaved ? 'Merged with context' : 'Merged without context'}
+                    </h3>
                   </div>
+                  <button
+                    onClick={onContinue}
+                    disabled={merging}
+                    className="flex items-center gap-2 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white transition-all text-sm font-medium shadow-md disabled:opacity-50"
+                  >
+                    <MessageCircle size={16} />
+                    Continue chat
+                  </button>
+                </div>
+                <div className="bg-white dark:bg-gray-800 rounded-xl p-4 border border-gray-200 dark:border-gray-600 shadow-sm">
+                  <p className="text-sm text-gray-700 dark:text-gray-300 leading-relaxed whitespace-pre-wrap">
+                    {subchat.contextSaved
+                      ? subchat.summary
+                      : 'This sub-chat was closed without saving context, so the main chat does not know about it.'}
+                  </p>
                 </div>
               </div>
             </div>
           )}
 
-          {/* Composer - Hidden in read-only mode */}
-          {!isReadOnly && (
-            <div className="bg-gray-50 dark:bg-gray-800">
-              <BranChatComposer
-                onSend={(content) => {
-                  onSendMessage(content);
-                  handleClearContext(); // Clear context after sending
-                }}
-                disabled={isLoading || isMerging}
-                initialValue={followUpText}
-                selectedContext={selectedContext}
-                onClearContext={handleClearContext}
-                placeholder={selectedContext ? "Ask a question about the selected text..." : "Ask about the selected text or message context..."}
-                conversationId={conversationId}
-                voiceInputEnabled={true}
-              />
-            </div>
-          )}
+          {!isMerged && (
+            <>
+              <div className="bg-gray-50 dark:bg-gray-800">
+                <BranChatComposer
+                  onSend={onSend}
+                  disabled={busy || merging}
+                  initialValue={followUpText}
+                  selectedContext={selectedContext}
+                  onClearContext={() => {
+                    setSelectedContext('');
+                    setFollowUpText('');
+                  }}
+                  placeholder={selectedContext ? 'Ask a question about the selected text...' : 'Ask about the selected text...'}
+                />
+              </div>
 
-          {/* Action Buttons - Professional positioning */}
-          {messages.length > 0 && !isReadOnly && (
-            <div className="bg-gray-50 dark:bg-gray-800">
-              <div className="px-6 py-4">
-                <div className="max-w-4xl mx-auto">
-                  <div className="flex justify-end gap-3">
+              {messages.length > 0 && (
+                <div className="bg-gray-50 dark:bg-gray-800 px-6 pb-4 -mt-2">
+                  <div className="max-w-4xl mx-auto flex flex-col sm:flex-row sm:justify-end gap-3">
                     <button
-                      onClick={handleContinueWithoutMergeClick}
-                      disabled={isMerging}
-                      className="flex items-center gap-2 px-4 py-2.5 rounded-lg border border-gray-300 dark:border-gray-600 text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 transition-all duration-200 disabled:opacity-50 disabled:cursor-not-allowed text-sm font-medium shadow-sm"
-                      title="Discard this SubChat completely - no context will be saved"
+                      onClick={() => onMerge(false)}
+                      disabled={merging || busy}
+                      className="flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg border border-gray-300 dark:border-gray-600 text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 transition-all disabled:opacity-50 disabled:cursor-not-allowed text-sm font-medium shadow-sm"
+                      title="Close the sub-chat and continue. The main chat and memory will not keep anything from it."
                     >
-                      <RotateCcw size={16} />
-                      Continue Without Merging
+                      <GitMerge size={16} />
+                      Merge &amp; continue without context
                     </button>
                     <button
-                      onClick={handleMergeClick}
-                      disabled={isMerging}
-                      className="flex items-center gap-2 px-6 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white transition-all duration-200 disabled:opacity-50 disabled:cursor-not-allowed text-sm font-medium shadow-lg hover:shadow-xl"
-                      title="Save this SubChat context globally - will be available in all future conversations"
+                      onClick={() => onMerge(true)}
+                      disabled={merging || busy}
+                      className="flex items-center justify-center gap-2 px-6 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white transition-all disabled:opacity-50 disabled:cursor-not-allowed text-sm font-medium shadow-lg"
+                      title="Summarise the sub-chat and add it to the main chat's context and to your memory."
                     >
-                      {isMerging ? (
+                      {merging ? (
                         <>
                           <div className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin"></div>
                           Merging...
                         </>
                       ) : (
                         <>
-                          <CheckCircle size={16} />
-                          Merge & Continue
+                          <GitMerge size={16} />
+                          Merge &amp; continue with context
                         </>
                       )}
                     </button>
                   </div>
                 </div>
-              </div>
-            </div>
+              )}
+            </>
           )}
 
-          {/* Merging overlay - Professional */}
-          {isMerging && (
-            <div className="absolute inset-0 bg-white/95 dark:bg-gray-900/95 backdrop-blur-md flex items-center justify-center z-50 rounded-2xl">
-              <div className="bg-white dark:bg-gray-800 rounded-2xl p-8 shadow-2xl border border-gray-200 dark:border-gray-600 max-w-md mx-4">
-                <div className="flex flex-col items-center gap-4">
-                  <div className="w-12 h-12 border-4 border-blue-200 border-t-blue-600 rounded-full animate-spin"></div>
-                  <div className="text-center">
-                    <h3 className="text-lg font-semibold text-gray-900 dark:text-white mb-2">
-                      Merging SubChat
-                    </h3>
-                    <p className="text-sm text-gray-600 dark:text-gray-400">
-                      Saving context and returning to main conversation...
-                    </p>
-                  </div>
-                </div>
+          {merging && (
+            <div className="absolute inset-0 bg-white/90 dark:bg-gray-900/90 backdrop-blur-sm flex items-center justify-center z-50 rounded-2xl">
+              <div className="flex flex-col items-center gap-4">
+                <div className="w-12 h-12 border-4 border-blue-200 border-t-blue-600 rounded-full animate-spin"></div>
+                <p className="text-sm text-gray-600 dark:text-gray-300">Merging sub-chat...</p>
               </div>
             </div>
           )}

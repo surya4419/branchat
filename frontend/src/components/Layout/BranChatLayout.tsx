@@ -1,201 +1,128 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { BranChatSidebar } from './BranChatSidebar';
 import { BranChatMainView } from '../Chat/BranChatMainView';
 import { NewChatModal } from '../Chat/NewChatModal';
-import { DevToolbar } from '../DevToolbar';
-import { Toast } from '../Toast';
-import { Conversation } from '../../types';
+import { showToast } from '../Toast';
+import { useAuth } from '../../contexts/AuthContext';
+import { conversationApi } from '../../lib/api';
+import type { Conversation } from '../../types';
 
-interface BranChatLayoutProps {
-  currentConversationId?: string;
-  onConversationChange: (id?: string) => void;
-  refreshKey: number;
+/** What to do as soon as a newly created chat is ready. */
+export interface PendingStart {
+  message?: string;
+  openUpload?: boolean;
 }
 
-export function BranChatLayout({
-  currentConversationId,
-  onConversationChange,
-  refreshKey
-}: BranChatLayoutProps) {
-  const [showNewChatModal, setShowNewChatModal] = useState(false);
+export function BranChatLayout() {
+  const { user } = useAuth();
+  const userId = user?.id;
   const [conversations, setConversations] = useState<Conversation[]>([]);
-  const [showLeftSidebar, setShowLeftSidebar] = useState(true);
-  const [isLeftSidebarCollapsed, setIsLeftSidebarCollapsed] = useState(false);
-  const [justDeletedConversation, setJustDeletedConversation] = useState(false);
+  const [currentId, setCurrentId] = useState<string | undefined>();
+  const [showNewChatModal, setShowNewChatModal] = useState(false);
+  const [pending, setPending] = useState<PendingStart | null>(null);
+  const [showMobileSidebar, setShowMobileSidebar] = useState(false);
+  const [isCollapsed, setIsCollapsed] = useState(false);
+  const [justDeleted, setJustDeleted] = useState(false);
 
-  useEffect(() => {
-    loadConversations();
-  }, [refreshKey]);
-
-  useEffect(() => {
-    // Don't automatically show modal - let users use the search interface
-    // Modal will be shown when they click "New Chat" button
-  }, [currentConversationId]);
-
-  const loadConversations = async (skipInitialization = false) => {
+  const refresh = useCallback(async () => {
     try {
-      const { conversationStorage } = await import('../../lib/conversationStorage');
-      
-      // Load conversations - no auto-initialization for new users
-      const conversationsArray = await conversationStorage.getConversations();
-      setConversations(conversationsArray);
-      
-      console.log('📚 Loaded conversations:', conversationsArray.length);
+      setConversations(await conversationApi.list());
     } catch (error) {
-      console.error('❌ Error loading conversations:', error);
-      setConversations([]);
+      showToast(error instanceof Error ? error.message : 'Could not load conversations', 'error');
     }
-  };
+  }, []);
 
-  const handleNewChat = () => {
+  // Start from a clean slate whenever the signed-in user (or guest session) changes.
+  useEffect(() => {
+    setCurrentId(undefined);
+    setPending(null);
+    setConversations([]);
+    if (userId) void refresh();
+  }, [userId, refresh]);
+
+  const requestNewChat = (start?: PendingStart) => {
+    setPending(start ?? null);
     setShowNewChatModal(true);
   };
 
-  const handleCreateChat = async (usePreviousKnowledge: boolean) => {
+  const createChat = async (usePreviousKnowledge: boolean) => {
+    setShowNewChatModal(false);
     try {
-      const { conversationStorage } = await import('../../lib/conversationStorage');
-      const title = usePreviousKnowledge ? 'New Chat (Previous Knowledge)' : 'New Chat';
-      const conversation = await conversationStorage.createConversation(title, usePreviousKnowledge);
-      
-      if (conversation) {
-        console.log('✅ Created conversation with previous knowledge:', usePreviousKnowledge);
-        onConversationChange(conversation.id);
-        setShowNewChatModal(false);
-        setJustDeletedConversation(false); // Clear the deletion flag
-        loadConversations(true); // Skip initialization since we just created a conversation
-      }
+      const conversation = await conversationApi.create(
+        usePreviousKnowledge ? 'New Chat (Previous Knowledge)' : 'New Chat',
+        usePreviousKnowledge
+      );
+      setJustDeleted(false);
+      setCurrentId(conversation.id);
+      setShowMobileSidebar(false);
+      await refresh();
     } catch (error) {
-      console.error('Error creating chat:', error);
+      setPending(null);
+      showToast(error instanceof Error ? error.message : 'Could not create the chat', 'error');
     }
   };
 
-  const handleCurrentConversationDeleted = () => {
-    // Clear the current conversation without automatically creating a new one
-    onConversationChange(undefined);
-    // Mark that we just deleted a conversation
-    setJustDeletedConversation(true);
-    // Load conversations but skip auto-initialization
-    loadConversations(true);
-    // Show the new chat modal after a brief delay to ensure proper state update
-    setTimeout(() => {
-      setShowNewChatModal(true);
-    }, 100);
-  };
+  const sidebar = (mobile: boolean) => (
+    <BranChatSidebar
+      conversations={conversations}
+      currentConversationId={currentId}
+      onSelectConversation={(id) => {
+        setCurrentId(id);
+        setPending(null);
+        if (mobile) setShowMobileSidebar(false);
+      }}
+      onNewChat={() => {
+        requestNewChat();
+        if (mobile) setShowMobileSidebar(false);
+      }}
+      onConversationUpdated={refresh}
+      onCurrentConversationDeleted={() => {
+        setCurrentId(undefined);
+        setJustDeleted(true);
+      }}
+      isCollapsed={mobile ? false : isCollapsed}
+      onToggleSidebar={() => (mobile ? setShowMobileSidebar(false) : setIsCollapsed((c) => !c))}
+    />
+  );
 
   return (
     <div className="flex h-screen bg-white dark:bg-[#1a1a1a] text-gray-800 dark:text-gray-100">
-      {/* Left Sidebar - branchat style */}
-      {showLeftSidebar && (
-        <div className={`hidden md:block bg-white dark:bg-[#1a1a1a] flex-shrink-0 transition-all duration-200 ${
-          isLeftSidebarCollapsed ? 'w-16' : 'w-[260px]'
-        }`}>
-          <BranChatSidebar
-            conversations={conversations}
-            currentConversationId={currentConversationId}
-            onSelectConversation={(id) => {
-              console.log('🔄 Layout: Conversation change requested:', id);
-              onConversationChange(id);
-            }}
-            onNewChat={handleNewChat}
-            onConversationUpdated={() => loadConversations(true)}
-            onCurrentConversationDeleted={handleCurrentConversationDeleted}
-            isCollapsed={isLeftSidebarCollapsed}
-            onToggleSidebar={() => {
-              if (isLeftSidebarCollapsed) {
-                setIsLeftSidebarCollapsed(false);
-              } else {
-                setIsLeftSidebarCollapsed(true);
-              }
-            }}
-          />
-        </div>
-      )}
+      <div
+        className={`hidden md:block bg-white dark:bg-[#1a1a1a] flex-shrink-0 transition-all duration-200 ${
+          isCollapsed ? 'w-16' : 'w-[260px]'
+        }`}
+      >
+        {sidebar(false)}
+      </div>
 
-      {/* Mobile Sidebar Overlay */}
-      {showLeftSidebar && (
-        <div className="md:hidden fixed inset-0 z-50 bg-black/50" onClick={() => setShowLeftSidebar(false)}>
-          <div className="w-[260px] h-full bg-white dark:bg-[#1a1a1a] animate-in slide-in-from-left duration-200" onClick={(e) => e.stopPropagation()}>
-            <BranChatSidebar
-              conversations={conversations}
-              currentConversationId={currentConversationId}
-              onSelectConversation={(id) => {
-                onConversationChange(id);
-                setShowLeftSidebar(false);
-              }}
-              onNewChat={() => {
-                handleNewChat();
-                setShowLeftSidebar(false);
-              }}
-              onConversationUpdated={() => loadConversations(true)}
-              onCurrentConversationDeleted={() => {
-                handleCurrentConversationDeleted();
-                setShowLeftSidebar(false);
-              }}
-              onToggleSidebar={() => setShowLeftSidebar(false)}
-            />
+      {showMobileSidebar && (
+        <div className="md:hidden fixed inset-0 z-50 bg-black/50" onClick={() => setShowMobileSidebar(false)}>
+          <div className="w-[260px] h-full bg-white dark:bg-[#1a1a1a]" onClick={(e) => e.stopPropagation()}>
+            {sidebar(true)}
           </div>
         </div>
       )}
 
-      {/* Main Chat Area */}
       <div className="flex-1 flex flex-col min-w-0">
         <BranChatMainView
-          conversationId={currentConversationId}
-          onConversationChange={() => {
-            // Only reload conversations if we have a current conversation
-            // This prevents auto-initialization when conversation is deleted
-            if (currentConversationId) {
-              loadConversations(true); // Skip initialization since we have a conversation
-            }
-          }}
-          onToggleLeftSidebar={() => {
-            if (isLeftSidebarCollapsed) {
-              setIsLeftSidebarCollapsed(false);
-            } else if (showLeftSidebar) {
-              setIsLeftSidebarCollapsed(true);
-            } else {
-              setShowLeftSidebar(true);
-            }
-          }}
-          justDeletedConversation={justDeletedConversation}
-          onNewChatRequest={() => setShowNewChatModal(true)}
-          onSwitchToConversation={(id) => {
-            console.log('🔄 Layout: Switching to conversation:', id);
-            onConversationChange(id);
-            // Reload conversations to update the sidebar
-            loadConversations(true);
-          }}
+          conversationId={currentId}
+          onConversationsChanged={refresh}
+          onToggleLeftSidebar={() => setShowMobileSidebar(true)}
+          onRequestNewChat={requestNewChat}
+          pending={currentId ? pending : null}
+          onPendingConsumed={() => setPending(null)}
+          justDeletedConversation={justDeleted}
         />
       </div>
 
-
-
-      {/* New Chat Modal */}
       <NewChatModal
         isOpen={showNewChatModal}
         onClose={() => {
           setShowNewChatModal(false);
-          // If user closes modal after deletion without creating a conversation,
-          // clear the deletion flag to allow search functionality
-          if (justDeletedConversation) {
-            setJustDeletedConversation(false);
-          }
+          setPending(null);
         }}
-        onCreateChat={handleCreateChat}
+        onCreateChat={createChat}
       />
-
-      {/* Development Toolbar */}
-      <DevToolbar
-        onToggleMockMemory={(enabled) => {
-          console.log('Mock memory retrieval:', enabled);
-        }}
-        onToggleMockSummaries={(enabled) => {
-          console.log('Mock summary generation:', enabled);
-        }}
-      />
-
-      {/* Global Toast Container */}
-      <Toast />
     </div>
   );
 }

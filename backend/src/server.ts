@@ -2,11 +2,14 @@ import app from './app';
 import { config } from './config/environment';
 import { logger } from './utils/logger';
 import { initializeDatabases, closeDatabases } from './config/database';
+import { memoryService } from './services/memory.service';
 
 // Initialize databases before starting server
 async function startServer() {
   try {
     await initializeDatabases();
+    // Optional Elasticsearch index for memory search. Never blocks startup.
+    await memoryService.initialize();
     
     const server = app.listen(config.port, () => {
       logger.info(`Server running on port ${config.port}`, {

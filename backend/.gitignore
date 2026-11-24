@@ -90,3 +90,6 @@ temp/
 .Trashes
 ehthumbs.db
 Thumbs.db
+# Uploaded files and OCR language data
+uploads/
+*.traineddata

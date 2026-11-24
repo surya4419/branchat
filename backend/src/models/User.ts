@@ -91,7 +91,6 @@ const userSchema = new Schema<IUser>({
 });
 
 // Indexes
-userSchema.index({ email: 1 }, { unique: true, sparse: true });
 userSchema.index({ isGuest: 1 });
 userSchema.index({ createdAt: 1 });
 userSchema.index({ lastActiveAt: 1 });

@@ -5,6 +5,8 @@ import ShortUniqueId from 'short-unique-id';
 import mongoose from 'mongoose';
 import { logger } from '../utils/logger';
 import { DocumentModel } from '../models/Document';
+import { llmService } from './llm.service';
+import { escapeRegex } from '../utils/text';
 
 // Import pdf-parse v2 API
 const { PDFParse } = require('pdf-parse');
@@ -112,25 +114,31 @@ class DocumentService {
    */
   chunkText(text: string, chunkSize: number = 1000): string[] {
     const chunks: string[] = [];
-    const sentences = text.split(/[.!?]+\s+/);
-    let currentChunk = '';
+    let current = '';
 
-    for (const sentence of sentences) {
-      if ((currentChunk + sentence).length > chunkSize && currentChunk.length > 0) {
-        chunks.push(currentChunk.trim());
-        currentChunk = sentence;
-      } else {
-        currentChunk += (currentChunk ? '. ' : '') + sentence;
-      }
-    }
+    const flush = () => {
+      if (current.trim()) chunks.push(current.trim());
+      current = '';
+    };
 
-    if (currentChunk.trim()) {
-      chunks.push(currentChunk.trim());
+    // Split on line breaks and sentence ends, then hard-split anything still too long.
+    const pieces = text
+      .split(/\n+|(?<=[.!?])\s+/)
+      .flatMap((piece) => {
+        if (piece.length <= chunkSize) return [piece];
+        const parts: string[] = [];
+        for (let i = 0; i < piece.length; i += chunkSize) parts.push(piece.slice(i, i + chunkSize));
+        return parts;
+      });
+
+    for (const piece of pieces) {
+      if (current && (current + ' ' + piece).length > chunkSize) flush();
+      current = current ? current + ' ' + piece : piece;
     }
+    flush();
 
     return chunks;
   }
-
   /**
    * Process uploaded file and associate with conversation
    */
@@ -150,18 +158,24 @@ class DocumentService {
         
         // If PDF text is empty, it might be scanned - try OCR
         if (!extractedText.trim()) {
-          logger.info('PDF appears to be scanned, attempting OCR');
-          extractedText = await this.extractTextFromImage(filePath);
+          logger.info('PDF has no text layer, extracting with Gemini');
+          extractedText = await llmService.extractTextFromFile(await fs.readFile(filePath), 'application/pdf');
         }
       } else if (['.jpg', '.jpeg', '.png', '.gif', '.bmp'].includes(fileExt)) {
-        extractedText = await this.extractTextFromImage(filePath);
+        extractedText = await this.extractTextFromImage(filePath).catch(() => '');
+        if (!extractedText.trim()) {
+          logger.info('OCR found no text, extracting with Gemini');
+          const mime = fileExt === '.png' ? 'image/png' : fileExt === '.gif' ? 'image/gif' : fileExt === '.bmp' ? 'image/bmp' : 'image/jpeg';
+          extractedText = await llmService.extractTextFromFile(await fs.readFile(filePath), mime);
+        }
       } else {
         throw new Error(`Unsupported file type: ${fileExt}`);
       }
 
       // Clean text
       extractedText = extractedText
-        .replace(/\s+/g, ' ')
+        .replace(/[ \t]+/g, ' ')
+        .replace(/\s*\n\s*/g, '\n')
         .replace(/\n{3,}/g, '\n\n')
         .trim();
 
@@ -248,7 +262,7 @@ class DocumentService {
 
           // Count keyword matches
           for (const keyword of keywords) {
-            const matches = (content.match(new RegExp(keyword, 'g')) || []).length;
+            const matches = (content.match(new RegExp(escapeRegex(keyword), 'g')) || []).length;
             score += matches;
           }
 
@@ -297,7 +311,7 @@ class DocumentService {
 
           // Count keyword matches
           for (const keyword of keywords) {
-            const matches = (content.match(new RegExp(keyword, 'g')) || []).length;
+            const matches = (content.match(new RegExp(escapeRegex(keyword), 'g')) || []).length;
             score += matches;
           }
 

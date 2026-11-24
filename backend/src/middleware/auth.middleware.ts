@@ -2,6 +2,8 @@ import { Request, Response, NextFunction } from 'express';
 import { authService, AuthTokenPayload } from '../services/auth.service';
 import { UserContext } from '../types';
 import { logger } from '../utils/logger';
+import { config } from '../config/environment';
+import crypto from 'crypto';
 
 // Extend Express Request to include user context
 declare global {
@@ -228,6 +230,34 @@ export function applyUserBasedRateLimit(req: Request, _res: Response, next: Next
   if (req.user?.isGuest) {
     // Could apply stricter rate limits for guests here
     logger.debug('Guest user request', { path: req.path });
+  }
+
+  next();
+}
+/**
+ * Middleware that only admits requests carrying the configured ADMIN_API_KEY
+ * in the x-admin-key header. When no key is configured the admin API is disabled.
+ */
+export function requireAdmin(req: Request, res: Response, next: NextFunction): void {
+  const expected = config.admin.apiKey;
+  const provided = req.headers['x-admin-key'];
+
+  const valid =
+    !!expected &&
+    typeof provided === 'string' &&
+    provided.length === expected.length &&
+    crypto.timingSafeEqual(Buffer.from(provided), Buffer.from(expected));
+
+  if (!valid) {
+    res.status(403).json({
+      success: false,
+      error: {
+        code: 'ADMIN_ONLY',
+        message: 'Admin access required',
+        timestamp: new Date().toISOString(),
+      },
+    });
+    return;
   }
 
   next();
