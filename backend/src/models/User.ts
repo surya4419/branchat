@@ -7,6 +7,8 @@ export interface IUser extends Document {
   name?: string;
   isGuest: boolean;
   memoryOptIn: boolean;
+  /** Incremented to revoke every token issued before (for example on password change). */
+  tokenVersion: number;
   apiKey?: string; // For user-provided Gemini keys
   createdAt: Date;
   updatedAt: Date;
@@ -63,6 +65,12 @@ const userSchema = new Schema<IUser>({
     required: true,
   },
   
+  tokenVersion: {
+    type: Number,
+    default: 0,
+    min: 0,
+  },
+
   apiKey: {
     type: String,
     select: false, // Don't include in queries by default for security

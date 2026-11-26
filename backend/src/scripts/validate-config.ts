@@ -11,5 +11,4 @@ console.log('CORS origin:   ', config.cors.origin);
 console.log('Guest mode:    ', config.guest.allowed ? 'enabled' : 'disabled');
 console.log('Gemini model:  ', config.gemini.model);
 console.log('Embeddings:    ', `${config.gemini.embeddingModel} (${config.gemini.embeddingDimensions} dimensions)`);
-console.log('Elasticsearch: ', config.elastic.url ?? 'not configured (memory is stored and searched in MongoDB)');
 console.log('Admin API:     ', config.admin.apiKey ? 'enabled' : 'disabled (set ADMIN_API_KEY to enable)');

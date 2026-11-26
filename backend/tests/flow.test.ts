@@ -1,7 +1,7 @@
 import request from 'supertest';
 import mongoose from 'mongoose';
 import { llm } from './fakeLlmSingleton';
-import { startHarness, register, guest, parseSSE, bufferText, Harness, Session } from './harness';
+import { startHarness, register, guest, parseSSE, bufferText, waitForDocument, Harness, Session } from './harness';
 
 jest.mock('../src/services/llm.service', () => ({
   // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -49,6 +49,19 @@ async function askInSubchat(s: Session, subchatId: string, content: string) {
   expect(res.status).toBe(201);
   return res.body.data;
 }
+
+async function waitFor<T>(fn: () => Promise<T | null | undefined | false>, timeoutMs = 5000): Promise<T> {
+  const started = Date.now();
+  for (;;) {
+    const value = await fn();
+    if (value) return value;
+    if (Date.now() - started > timeoutMs) throw new Error('timed out waiting for condition');
+    await new Promise((r) => setTimeout(r, 50));
+  }
+}
+
+const chatMemory = (conversationId: string) =>
+  mongoose.connection.collection('summaries').findOne({ kind: 'conversation', conversationId: new mongoose.Types.ObjectId(conversationId) });
 
 const subchatSummaryMessages = (conversationId: string) =>
   mongoose.connection
@@ -146,6 +159,36 @@ describe('chat', () => {
     const conv = await request(h.app).get(`/api/conversations/${id}`).set(alice.auth);
     expect(conv.body.data.conversation.title).toBe('What is a monad in Haskell?');
     expect(conv.body.data.messages.data).toHaveLength(4);
+  });
+
+  it('shortens long older messages in the history but keeps the newest 10 in full', async () => {
+    const id = await createConversation(alice, false);
+    const longOld = `OLDSTART ${'a'.repeat(6000)} OLDEND`;
+    const longNew = `NEWSTART ${'b'.repeat(6000)} NEWEND`;
+    // Insert history directly: one long old answer, nine short turns, then a long recent answer.
+    const base = Date.now() - 60_000;
+    const docs = [{ role: 'user', content: 'first question about a long topic' }, { role: 'assistant', content: longOld }];
+    for (let i = 0; i < 8; i++) docs.push({ role: i % 2 ? 'assistant' : 'user', content: `short turn ${i}` });
+    docs.push({ role: 'assistant', content: longNew });
+    await mongoose.connection.collection('messages').insertMany(
+      docs.map((d, i) => ({ ...d, conversationId: new mongoose.Types.ObjectId(id), createdAt: new Date(base + i * 1000), updatedAt: new Date() }))
+    );
+
+    await sendMessage(alice, id, 'and the final question');
+    const history = lastCall().messages!.filter((m) => m.role !== 'system');
+    const sentOld = history.find((m) => m.content.startsWith('OLDSTART'))!;
+    const sentNew = history.find((m) => m.content.startsWith('NEWSTART'))!;
+
+    expect(history).toHaveLength(12);
+    expect(sentOld.content).toContain('[... earlier message shortened ...]');
+    expect(sentOld.content).not.toContain('OLDEND');
+    expect(sentOld.content.length).toBeLessThan(4100);
+    expect(sentNew.content).toBe(longNew); // within the newest 10: untouched
+    expect(history[history.length - 1].content).toBe('and the final question');
+
+    // Only the prompt is shortened; the stored message is complete.
+    const stored = await mongoose.connection.collection('messages').findOne({ content: longOld });
+    expect(stored).not.toBeNull();
   });
 
   it('ignores a client-supplied role so users cannot inject system or assistant messages', async () => {
@@ -291,16 +334,17 @@ describe('sub-chats: branching, context and merging', () => {
     const sub = await createSubchat(alice, id, first.assistantMessage!.id, 'ownership');
     await askInSubchat(alice, sub, 'Explain lifetimes quokka');
 
-    const before = await mongoose.connection.collection('summaries').countDocuments();
+    const before = await mongoose.connection.collection('summaries').countDocuments({ kind: 'subchat' });
     const merge = await request(h.app).post(`/api/subchats/${sub}/merge`).set(alice.auth).send({ saveContext: false });
     expect(merge.status).toBe(200);
     expect(merge.body.data.contextSaved).toBe(false);
     expect(merge.body.data.memoryStored).toBe(false);
     expect(merge.body.data.subchat.status).toBe('resolved');
-    expect(llm.calls.some((c) => c.kind === 'summary')).toBe(false);
+    // The sub-chat transcript is never summarised (the main chat's own background summary may run).
+    expect(llm.calls.some((c) => c.kind === 'summary' && (c.text ?? '').includes('sub-chat about'))).toBe(false);
 
     expect(await subchatSummaryMessages(id)).toHaveLength(0);
-    expect(await mongoose.connection.collection('summaries').countDocuments()).toBe(before);
+    expect(await mongoose.connection.collection('summaries').countDocuments({ kind: 'subchat' })).toBe(before);
 
     await sendMessage(alice, id, 'What did we just discuss in the side chat?');
     const prompt = systemPromptOf(lastCall());
@@ -473,8 +517,11 @@ describe('previous knowledge and long-term memory', () => {
     expect(search.status).toBe(200);
     expect(search.body.data.memories[0].summary).toContain('terraform');
 
+    // Bob only ever sees memories of his own chats, never Alice's.
     const bobList = await request(h.app).get('/api/memory/list').set(bob.auth);
-    expect(bobList.body.data.memories).toHaveLength(0);
+    const aliceConversations = (await mongoose.connection.collection('conversations').find({ userId: new mongoose.Types.ObjectId(alice.userId) }).project({ _id: 1 }).toArray()).map((c) => String(c._id));
+    expect(bobList.body.data.memories.some((m: any) => aliceConversations.includes(m.conversationId))).toBe(false);
+    expect(bobList.body.data.memories.some((m: any) => m.kind === 'subchat')).toBe(false);
 
     const guestSession = await guest(h.app);
     const guestRes = await request(h.app).get('/api/memory/list').set(guestSession.auth);
@@ -511,7 +558,7 @@ describe('documents', () => {
 
     const listOwn = await request(h.app).get(`/api/documents/list?conversationId=${id}`).set(alice.auth);
     expect(listOwn.status).toBe(200);
-    expect(listOwn.body.documents).toEqual([]);
+    expect(listOwn.body.data.documents).toEqual([]);
 
     const listOther = await request(h.app).get(`/api/documents/list?conversationId=${id}`).set(bob.auth);
     expect(listOther.status).toBe(404);
@@ -522,6 +569,83 @@ describe('documents', () => {
     expect(searchOther.status).toBe(404);
     const clearOther = await request(h.app).post('/api/documents/clear').set(bob.auth).send({ conversationId: id });
     expect(clearOther.status).toBe(404);
+  });
+
+  it('uploads a PDF, extracts its text and uses the standard response format', async () => {
+    const id = await createConversation(alice, false);
+    const line = 'The office dog is named Biscuit and loves carrots.';
+    const content = `BT /F1 14 Tf 72 720 Td (${line}) Tj ET`;
+    const objs = [
+      '<< /Type /Catalog /Pages 2 0 R >>',
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>',
+      `<< /Length ${content.length} >>\nstream\n${content}\nendstream`,
+      '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+    ];
+    let pdf = '%PDF-1.4\n';
+    const offsets: number[] = [];
+    objs.forEach((o, i) => { offsets.push(pdf.length); pdf += `${i + 1} 0 obj\n${o}\nendobj\n`; });
+    const xref = pdf.length;
+    pdf += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n` + offsets.map((o) => `${String(o).padStart(10, '0')} 00000 n \n`).join('');
+    pdf += `trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+
+    const up = await request(h.app)
+      .post('/api/documents/upload')
+      .set(alice.auth)
+      .field('conversationId', id)
+      .attach('file', Buffer.from(pdf, 'latin1'), { filename: 'handbook.pdf', contentType: 'application/pdf' });
+    expect(up.status).toBe(202);
+    expect(up.body.success).toBe(true);
+    expect(up.body.data.document.status).toBe('processing');
+    const ready = await waitForDocument(h.app, alice.auth, up.body.data.document.id);
+    expect(ready.status).toBe('ready');
+    expect(ready.filename).toBe('handbook.pdf');
+    expect(ready.textLength).toBeGreaterThan(20);
+
+    const list = await request(h.app).get(`/api/documents/list?conversationId=${id}`).set(alice.auth);
+    expect(list.body.data.documents).toHaveLength(1);
+
+    const search = await request(h.app).post('/api/documents/search').set(alice.auth).send({ query: 'office dog Biscuit', conversationId: id });
+    expect(search.body.data.results[0].content).toContain('Biscuit');
+
+    const otherUser = await request(h.app).delete(`/api/documents/${up.body.data.document.id}`).set(bob.auth);
+    expect(otherUser.status).toBe(404);
+    expect(otherUser.body.error.code).toBe('DOCUMENT_NOT_FOUND');
+    const del = await request(h.app).delete(`/api/documents/${up.body.data.document.id}`).set(alice.auth);
+    expect(del.status).toBe(200);
+  });
+
+  it('rejects bad uploads with 400 and a clear code', async () => {
+    const id = await createConversation(alice, false);
+    const wrongType = await request(h.app)
+      .post('/api/documents/upload')
+      .set(alice.auth)
+      .field('conversationId', id)
+      .attach('file', Buffer.from('plain text'), { filename: 'notes.txt', contentType: 'text/plain' });
+    expect(wrongType.status).toBe(400);
+    expect(wrongType.body.error.code).toBe('UNSUPPORTED_FILE_TYPE');
+
+    const tooLarge = await request(h.app)
+      .post('/api/documents/upload')
+      .set(alice.auth)
+      .field('conversationId', id)
+      .attach('file', Buffer.alloc(10 * 1024 * 1024 + 1), { filename: 'big.pdf', contentType: 'application/pdf' });
+    expect(tooLarge.status).toBe(400);
+    expect(tooLarge.body.error.code).toBe('FILE_TOO_LARGE');
+
+    const noFile = await request(h.app).post('/api/documents/upload').set(alice.auth).field('conversationId', id);
+    expect(noFile.body.error.code).toBe('FILE_REQUIRED');
+
+    const unreadable = await request(h.app)
+      .post('/api/documents/upload')
+      .set(alice.auth)
+      .field('conversationId', id)
+      .attach('file', Buffer.from('%PDF-1.4 this is not a real pdf'), { filename: 'broken.pdf', contentType: 'application/pdf' });
+    // Accepted, then processed in the background. The parser cannot read it, so Gemini is asked.
+    expect(unreadable.status).toBe(202);
+    const final = await waitForDocument(h.app, alice.auth, unreadable.body.data.document.id);
+    expect(['ready', 'failed']).toContain(final.status);
+    expect(JSON.stringify(final)).not.toMatch(/at \w+ \(|\.ts:\d+/); // no stack traces leak
   });
 
   it('inserts uploaded document text into the prompt', async () => {
@@ -549,7 +673,25 @@ describe('voice transcription', () => {
       .set(alice.auth)
       .attach('audio', Buffer.from('RIFFfakewavdata'), { filename: 'speech.wav', contentType: 'audio/wav' });
     expect(res.status).toBe(200);
-    expect(res.body.text).toBe('transcript of 15 bytes as audio/wav');
+    expect(res.body.data.text).toBe('transcript of 15 bytes as audio/wav');
+  });
+
+  it('returns no text for a silent recording without calling Gemini', async () => {
+    const samples = 16000;
+    const wav = Buffer.alloc(44 + samples * 2);
+    wav.write('RIFF', 0); wav.writeUInt32LE(36 + samples * 2, 4); wav.write('WAVE', 8); wav.write('fmt ', 12);
+    wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22); wav.writeUInt32LE(16000, 24);
+    wav.writeUInt32LE(32000, 28); wav.writeUInt16LE(2, 32); wav.writeUInt16LE(16, 34); wav.write('data', 36); wav.writeUInt32LE(samples * 2, 40);
+    const spy = jest.spyOn(llm, 'transcribeAudio');
+
+    const res = await request(h.app)
+      .post('/api/ai/transcribe')
+      .set(alice.auth)
+      .attach('audio', wav, { filename: 'silence.wav', contentType: 'audio/wav' });
+    expect(res.status).toBe(200);
+    expect(res.body.data.text).toBe('');
+    expect(spy).not.toHaveBeenCalled();
+    spy.mockRestore();
   });
 
   it('rejects missing or unsupported audio', async () => {
@@ -571,10 +713,12 @@ describe('deleting data', () => {
     await askInSubchat(alice, sub, 'What is OTP?');
     await request(h.app).post(`/api/subchats/${sub}/merge`).set(alice.auth).send({ saveContext: true });
 
+    await waitFor(() => chatMemory(id)); // let the background chat summary land before deleting
+
     const del = await request(h.app).delete(`/api/conversations/${id}`).set(alice.auth);
     expect(del.status).toBe(200);
     expect(del.body.data.subchats).toBe(1);
-    expect(del.body.data.memories).toBe(1);
+    expect(del.body.data.memories).toBe(2); // the chat's own memory and the sub-chat's
 
     const db = mongoose.connection;
     expect(await db.collection('subchats').countDocuments({ _id: new mongoose.Types.ObjectId(sub) })).toBe(0);

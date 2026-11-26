@@ -3,12 +3,14 @@ import { Conversation } from '../models/Conversation';
 import { Message } from '../models/Message';
 import { llmService } from '../services/llm.service';
 import { contextService } from '../services/context.service';
+import { memoryService } from '../services/memory.service';
 import { findOwnedConversation, deleteConversationCascade } from '../services/conversation.service';
 import { logger } from '../utils/logger';
 import { fail, ok } from '../utils/http';
 import { openSSE } from '../utils/sse';
 import { toUserQueryId } from '../utils/ids';
 import { resolveScope } from '../utils/scope';
+import { withTransaction } from '../utils/transaction';
 import { LLMMessage, PaginatedResponse } from '../types';
 
 function toConversationDto(conv: any) {
@@ -131,7 +133,10 @@ export class ConversationsController {
         role: 'user',
         content,
       });
-      contextService.scheduleEmbedding(userMessage.id, content, 'user');
+      // Embed the question once. The same result is stored on the message (for future searches)
+      // and, in previous-knowledge chats, used right away to search memories and past messages.
+      const questionEmbedding = contextService.embedOnce(content);
+      contextService.storeEmbedding(userMessage.id, content, 'user', questionEmbedding);
 
       const conversationUpdate: Record<string, unknown> = { lastMessageAt: new Date() };
       if (priorCount === 0) {
@@ -150,7 +155,7 @@ export class ConversationsController {
       let llmError: string | null = null;
 
       try {
-        const prompt = await contextService.buildChatPrompt(conversation, scope, content, priorCount === 0);
+        const prompt = await contextService.buildChatPrompt(conversation, scope, content, priorCount === 0, questionEmbedding);
         const history = await contextService.getHistory(conversation.id);
         const messages: LLMMessage[] = [{ role: 'system', content: prompt.systemPrompt }, ...history];
         const options = { maxTokens: prompt.answerAllQuestions ? 16000 : undefined };
@@ -179,11 +184,13 @@ export class ConversationsController {
               memoryCount: prompt.meta.memories + prompt.meta.pastMessages,
             },
           });
-          contextService.scheduleEmbedding(assistantMessage.id, reply, 'assistant');
+          contextService.storeEmbedding(assistantMessage.id, reply, 'assistant');
           await Conversation.updateOne(
             { _id: conversation._id },
             { $set: { lastMessageAt: new Date() }, $inc: { messageCount: 1 } }
           );
+          // Keep a rolling summary of this chat in long-term memory (runs in the background).
+          void memoryService.summarizeConversationIfNeeded(conversation.id, scope);
         }
       } catch (error) {
         llmError = error instanceof Error ? error.message : 'Failed to generate a response';
@@ -278,7 +285,7 @@ export class ConversationsController {
         fail(res, 404, 'CONVERSATION_NOT_FOUND', 'Conversation not found or access denied');
         return;
       }
-      const deleted = await deleteConversationCascade(conversation.id);
+      const deleted = await withTransaction((session) => deleteConversationCascade(conversation.id, session));
       ok(res, { deletedConversationId: conversation.id, ...deleted });
     } catch (error) {
       logger.error('Failed to delete conversation', { error, conversationId: req.params.id });

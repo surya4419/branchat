@@ -7,13 +7,12 @@
     "dev": "nodemon src/server.ts",
     "build": "tsc",
     "start": "node dist/server.js",
-    "test": "jest",
-    "test:coverage": "jest --coverage",
+    "test": "node --experimental-vm-modules node_modules/jest/bin/jest.js",
+    "test:coverage": "node --experimental-vm-modules node_modules/jest/bin/jest.js --coverage",
     "validate": "ts-node -r tsconfig-paths/register src/scripts/validate-config.ts",
     "embeddings:backfill": "ts-node -r tsconfig-paths/register src/scripts/generate-embeddings.ts"
   },
   "dependencies": {
-    "@elastic/elasticsearch": "^8.11.0",
     "@google/genai": "^3.6.1",
     "@types/bcryptjs": "^2.4.6",
     "@types/cors": "^2.8.19",
@@ -35,6 +34,7 @@
     "jsonwebtoken": "^9.0.2",
     "mongoose": "^8.0.3",
     "multer": "^2.0.2",
+    "pdf-lib": "^1.17.1",
     "pdf-parse": "^2.4.5",
     "short-unique-id": "^5.3.2",
     "tesseract.js": "^6.0.1",

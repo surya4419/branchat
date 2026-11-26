@@ -64,6 +64,7 @@ export class MergeController {
 
       let result: SummaryResult | null = null;
       let memoryStored = false;
+      let removedEarlierContext = false;
 
       if (saveContext) {
         const transcript = messages
@@ -106,7 +107,7 @@ export class MergeController {
 
         if (!scope.isGuest && scope.memoryOptIn) {
           try {
-            await memoryService.storeMemory({
+            await memoryService.storeSubchatMemory({
               subchatId: subchat.id,
               conversationId: subchat.conversationId.toString(),
               userId: scope.userId,
@@ -115,8 +116,6 @@ export class MergeController {
               keywords: result.keywords,
               actions: result.actions,
               artifacts: result.artifacts,
-              createdAt: subchat.createdAt,
-              mergedAt: new Date(),
             });
             memoryStored = true;
           } catch (error) {
@@ -126,8 +125,9 @@ export class MergeController {
         }
       } else {
         // Merge without context: make sure nothing from an earlier merge remains in the parent chat or memory.
-        await Message.deleteMany(parentFilter);
-        await memoryService.deleteMemory(scope.userId, subchat.id).catch(() => false);
+        const removed = await Message.deleteMany(parentFilter);
+        removedEarlierContext = removed.deletedCount > 0;
+        await memoryService.deleteSubchatMemory(scope.userId, subchat.id).catch(() => false);
         subchat.summary = '';
         subchat.contextSaved = false;
         subchat.includeInMemory = false;
@@ -135,6 +135,15 @@ export class MergeController {
 
       subchat.status = 'resolved';
       await subchat.save();
+
+      // Keep the parent chat's memory in step with its merged sub-chats (in the background).
+      if (saveContext || removedEarlierContext) {
+        void memoryService.summarizeConversationIfNeeded(
+          subchat.conversationId.toString(),
+          scope,
+          saveContext ? 'subchat-merged' : 'subchat-removed'
+        );
+      }
 
       ok(res, {
         subchat: toSubchatDto(subchat),

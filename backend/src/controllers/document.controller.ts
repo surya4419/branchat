@@ -1,247 +1,181 @@
 import { Request, Response } from 'express';
-import { documentService } from '../services/document.service';
-import { logger } from '../utils/logger';
-import { findOwnedConversation } from '../services/conversation.service';
 import * as fs from 'fs-extra';
+import { documentService, ProcessedDocument } from '../services/document.service';
+import { findOwnedConversation } from '../services/conversation.service';
+import { logger } from '../utils/logger';
+import { fail, ok } from '../utils/http';
 
 /** Respond 404 and return false unless the conversation belongs to the requesting user. */
 async function ownsConversation(req: Request, res: Response, conversationId: unknown): Promise<boolean> {
   const userId = req.user?.userId;
   if (!userId || typeof conversationId !== 'string' || !(await findOwnedConversation(conversationId, userId))) {
-    res.status(404).json({ error: 'Conversation not found or access denied' });
+    fail(res, 404, 'CONVERSATION_NOT_FOUND', 'Conversation not found or access denied');
     return false;
   }
   return true;
 }
 
+/** Remove the temporary upload. Never throws. */
+const discardUpload = (req: Request) => (req.file ? fs.remove(req.file.path).catch(() => undefined) : Promise.resolve());
+
+/** The fields of a document the browser needs (no full text). */
+function toDto(doc: ProcessedDocument) {
+  return {
+    id: doc.id,
+    filename: doc.filename,
+    fileType: doc.fileType,
+    status: doc.status,
+    error: doc.error ?? null,
+    totalChunks: doc.totalChunks,
+    embeddedChunks: doc.embeddedChunks,
+    pageCount: doc.pageCount ?? null,
+    hasOverview: !!doc.overview,
+    textLength: doc.textLength,
+    processedAt: doc.processedAt,
+  };
+}
+
 export class DocumentController {
   /**
-   * Upload and process document
+   * POST /api/documents/upload (multipart: file, conversationId)
+   * Returns 202 at once with status "processing". Reading, chunking and embedding run in the
+   * background; poll GET /api/documents/:id until the status is "ready" or "failed".
    */
   async upload(req: Request, res: Response): Promise<void> {
-    try {
-      if (!req.file) {
-        res.status(400).json({ error: 'No file uploaded' });
-        return;
-      }
+    if (!req.file) {
+      fail(res, 400, 'FILE_REQUIRED', 'No file uploaded');
+      return;
+    }
 
+    try {
       const { conversationId } = req.body;
       if (!conversationId) {
-        await fs.remove(req.file.path).catch(() => {});
-        res.status(400).json({ error: 'conversationId is required' });
+        await discardUpload(req);
+        fail(res, 400, 'CONVERSATION_ID_REQUIRED', 'conversationId is required');
         return;
       }
       if (!(await ownsConversation(req, res, conversationId))) {
-        await fs.remove(req.file.path).catch(() => {});
+        await discardUpload(req);
         return;
       }
 
       const userId = req.user!.userId as string;
-      
-      logger.info('Processing uploaded file', {
-        filename: req.file.originalname,
-        size: req.file.size,
-        mimetype: req.file.mimetype,
-        userId,
-        conversationId
-      });
+      logger.info('Upload accepted', { filename: req.file.originalname, size: req.file.size, userId, conversationId });
 
-      const processedDoc = await documentService.processFile(
-        req.file.path,
-        req.file.originalname,
-        userId,
-        conversationId
-      );
-
-      res.json({
-        success: true,
-        document: {
-          id: processedDoc.id,
-          filename: processedDoc.filename,
-          fileType: processedDoc.fileType,
-          totalChunks: processedDoc.totalChunks,
-          textLength: processedDoc.extractedText.length,
-          processedAt: processedDoc.processedAt
-        }
-      });
-
+      // From here the background job owns the temporary file and deletes it when done.
+      const doc = await documentService.acceptUpload(req.file.path, req.file.originalname, userId, conversationId);
+      ok(res, { document: toDto(doc) }, 202);
     } catch (error) {
-      const errorMessage = error instanceof Error ? error.message : 'Unknown error';
-      const errorDetails = error instanceof Error ? error.stack : String(error);
-      
-      logger.error('Document upload failed', { 
-        error: errorMessage,
-        details: errorDetails,
-        userId: req.user?.userId,
-        filename: req.file?.originalname
-      });
-      
-      res.status(500).json({ 
-        error: 'Failed to process document',
-        message: errorMessage,
-        details: process.env.NODE_ENV === 'development' ? errorDetails : undefined
-      });
+      await discardUpload(req);
+      logger.error('Document upload failed', { error: error instanceof Error ? error.message : error, userId: req.user?.userId });
+      fail(res, 500, 'DOCUMENT_UPLOAD_FAILED', 'Failed to accept the upload');
+    }
+  }
+
+  /** GET /api/documents/:documentId - status and details of one of the user's documents. */
+  async get(req: Request, res: Response): Promise<void> {
+    try {
+      const doc = await documentService.getDocument(req.params.documentId, req.user!.userId as string);
+      if (!doc) {
+        fail(res, 404, 'DOCUMENT_NOT_FOUND', 'Document not found');
+        return;
+      }
+      ok(res, { document: toDto(doc) });
+    } catch (error) {
+      logger.error('Document lookup failed', { error, userId: req.user?.userId });
+      fail(res, 500, 'DOCUMENT_LOOKUP_FAILED', 'Failed to load the document');
     }
   }
 
   /**
-   * Search within uploaded documents
+   * POST /api/documents/search  Body: { query, conversationId, topK? }
+   * Response: { success, data: { query, results, totalResults } }
    */
   async search(req: Request, res: Response): Promise<void> {
     try {
       const { query, conversationId, topK = 5 } = req.body;
-
       if (!query) {
-        res.status(400).json({ error: 'Query is required' });
+        fail(res, 400, 'QUERY_REQUIRED', 'Query is required');
         return;
       }
-
       if (!conversationId) {
-        res.status(400).json({ error: 'conversationId is required' });
+        fail(res, 400, 'CONVERSATION_ID_REQUIRED', 'conversationId is required');
         return;
       }
       if (!(await ownsConversation(req, res, conversationId))) return;
 
       const results = await documentService.searchDocuments(String(query), conversationId, Math.min(20, Number(topK) || 5));
 
-      logger.info('Document search completed', {
-        conversationId,
+      ok(res, {
         query,
-        resultsCount: results.length
-      });
-
-      res.json({
-        success: true,
-        query,
-        results: results.map(chunk => ({
+        results: results.map((chunk) => ({
           documentId: chunk.documentId,
           filename: chunk.filename,
           chunkIndex: chunk.chunkIndex,
+          pageStart: chunk.pageStart ?? null,
+          pageEnd: chunk.pageEnd ?? null,
           content: chunk.content,
-          preview: chunk.content.substring(0, 200) + '...'
+          preview: chunk.content.length > 200 ? `${chunk.content.substring(0, 200)}...` : chunk.content,
         })),
-        totalResults: results.length
+        totalResults: results.length,
       });
-
     } catch (error) {
-      logger.error('Document search failed', { 
-        error, 
-        userId: req.user?.userId 
-      });
-      
-      res.status(500).json({ 
-        error: 'Failed to search documents',
-        message: error instanceof Error ? error.message : 'Unknown error'
-      });
+      logger.error('Document search failed', { error, userId: req.user?.userId });
+      fail(res, 500, 'DOCUMENT_SEARCH_FAILED', 'Failed to search documents');
     }
   }
 
   /**
-   * List documents for a conversation
+   * GET /api/documents/list?conversationId=...
+   * Response: { success, data: { documents, totalDocuments } }
    */
   async list(req: Request, res: Response): Promise<void> {
     try {
       const { conversationId } = req.query;
-
       if (!conversationId || typeof conversationId !== 'string') {
-        res.status(400).json({ error: 'conversationId is required' });
+        fail(res, 400, 'CONVERSATION_ID_REQUIRED', 'conversationId is required');
         return;
       }
-
       if (!(await ownsConversation(req, res, conversationId))) return;
 
       const documents = await documentService.getConversationDocuments(conversationId);
-
-      res.json({
-        success: true,
-        documents: documents.map(doc => ({
-          id: doc.id,
-          filename: doc.filename,
-          fileType: doc.fileType,
-          totalChunks: doc.totalChunks,
-          textLength: doc.extractedText.length,
-          processedAt: doc.processedAt
-        })),
-        totalDocuments: documents.length
-      });
-
+      ok(res, { documents: documents.map(toDto), totalDocuments: documents.length });
     } catch (error) {
-      logger.error('Document list failed', { 
-        error, 
-        userId: req.user?.userId 
-      });
-      
-      res.status(500).json({ 
-        error: 'Failed to list documents',
-        message: error instanceof Error ? error.message : 'Unknown error'
-      });
+      logger.error('Document list failed', { error, userId: req.user?.userId });
+      fail(res, 500, 'DOCUMENT_LIST_FAILED', 'Failed to list documents');
     }
   }
 
-  /**
-   * Delete document
-   */
+  /** DELETE /api/documents/:documentId  (only the owner's documents can be deleted) */
   async delete(req: Request, res: Response): Promise<void> {
     try {
-      const { documentId } = req.params;
-      const userId = req.user?.userId || 'guest';
-
-      const deleted = await documentService.deleteDocument(documentId, userId);
-
+      const deleted = await documentService.deleteDocument(req.params.documentId, req.user!.userId as string);
       if (!deleted) {
-        res.status(404).json({ error: 'Document not found' });
+        fail(res, 404, 'DOCUMENT_NOT_FOUND', 'Document not found');
         return;
       }
-
-      res.json({
-        success: true,
-        message: 'Document deleted successfully'
-      });
-
+      ok(res, { deletedDocumentId: req.params.documentId });
     } catch (error) {
-      logger.error('Document deletion failed', { 
-        error, 
-        userId: req.user?.userId 
-      });
-      
-      res.status(500).json({ 
-        error: 'Failed to delete document',
-        message: error instanceof Error ? error.message : 'Unknown error'
-      });
+      logger.error('Document deletion failed', { error, userId: req.user?.userId });
+      fail(res, 500, 'DOCUMENT_DELETE_FAILED', 'Failed to delete document');
     }
   }
 
-  /**
-   * Clear all documents for a conversation
-   */
+  /** POST /api/documents/clear  Body: { conversationId } */
   async clear(req: Request, res: Response): Promise<void> {
     try {
       const { conversationId } = req.body;
-
       if (!conversationId) {
-        res.status(400).json({ error: 'conversationId is required' });
+        fail(res, 400, 'CONVERSATION_ID_REQUIRED', 'conversationId is required');
         return;
       }
-
       if (!(await ownsConversation(req, res, conversationId))) return;
 
       await documentService.clearConversationDocuments(conversationId);
-
-      res.json({
-        success: true,
-        message: 'All documents cleared successfully'
-      });
-
+      ok(res, { cleared: true });
     } catch (error) {
-      logger.error('Document clear failed', { 
-        error, 
-        userId: req.user?.userId 
-      });
-      
-      res.status(500).json({ 
-        error: 'Failed to clear documents',
-        message: error instanceof Error ? error.message : 'Unknown error'
-      });
+      logger.error('Document clear failed', { error, userId: req.user?.userId });
+      fail(res, 500, 'DOCUMENT_CLEAR_FAILED', 'Failed to clear documents');
     }
   }
 }

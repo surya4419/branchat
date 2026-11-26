@@ -17,19 +17,28 @@ Built with React + TypeScript on the front end and Node.js + Express + MongoDB o
 
 ### Previous knowledge or a fresh start
 Every new chat begins with a choice:
-- **Use previous knowledge**: answers also draw on your other conversations. BranChat looks up long-term memory (merged sub-chat summaries with their decisions and artifacts), semantically similar messages from past chats, a short digest of your latest chats and documents you uploaded earlier. Replies that used past knowledge are marked.
+- **Use previous knowledge**: answers also draw on your other conversations. BranChat searches long-term memory (summaries of your past chats and of merged sub-chats, with their decisions and artifacts), the messages of all your past chats, a short digest of your latest chats and documents you uploaded earlier. Replies that used past knowledge are marked.
 - **Start fresh**: answers are based only on the current conversation.
 
 Other users' data is never used. Guests can use previous knowledge across their own session's chats but have no long-term memory.
 
 ### Memory
-Long-term memory is created from sub-chats merged with context and stored in MongoDB with an embedding for semantic search. Elasticsearch is **optional**: when `ELASTIC_URL` is set and reachable, it is used as the search index; otherwise MongoDB search is used. You can review and delete what is remembered from **Memory** in the user menu, and switch memory off in **Settings**.
+BranChat stores two kinds of long-term memory per registered user, both in MongoDB:
+- **Chat memories**: every main conversation is summarised in the background after its first question and answer, so even a one-question chat is remembered. The summary is refreshed after every further 6 messages, and each refresh is given the previous summary so earlier points are kept. Chats that are only pleasantries ("hi", "thanks") are skipped until something real is asked. Each summary lists the key points, decisions and artifacts such as code, names or commands.
+- **Sub-chat memories**: created when you merge a sub-chat with context.
+- **Chat memories include their merged sub-chats.** Merging a sub-chat with context refreshes its parent chat's memory straight away, so a match on an old chat also tells the model which side topics it explored. Merging a sub-chat without context after it had been merged with context, or discarding it, rebuilds the parent's memory without it. Each sub-chat memory is also found on its own and is labelled with its parent chat's title.
+
+Each memory has a Gemini embedding. A chat that uses previous knowledge never sees its own memory, since it already has the full history.
+
+**Search** is hybrid. Every candidate is scored by meaning (cosine similarity of embeddings) and by keywords (how many query terms it contains), the two rankings are fused with Reciprocal Rank Fusion, and the top results are used. All of a user's memories and past messages are searched, with no recency cap, streamed in batches so memory use stays flat. Items without an embedding are still found by keywords. It is an exact scan, which is fast for one person's history; it is not an approximate index meant for millions of items.
+
+Guests and users who switch memory off in **Settings** get no memories. Review and delete memories from **Memory** in the user menu.
 
 ### Other features
 - **Streaming replies** in the main chat and in sub-chats.
-- **Documents**: upload PDFs and images (up to 10 MB). Text is extracted (PDF text layer; images via Tesseract OCR; scanned PDFs and unreadable images fall back to Gemini). Relevant passages are retrieved by keyword search and added to the prompt. Manage uploads from the document button in the chat header.
-- **Voice input**: record from the microphone; Gemini transcribes it. Needs microphone permission.
-- **Accounts**: register and sign in with JWT auth, edit your display name, change your password, export your data as JSON, delete your account (removes all your data).
+- **Documents**: upload PDFs and images (up to 10 MB). Uploads return at once and are read in the background (two files at a time); the chat shows "Reading the file..." until the file is ready, and the model is told a file is still being processed. Every page is read: the PDF text layer with pdf-parse (pdf.js); scanned PDFs with Gemini in ranges of 10 pages (split with pdf-lib, and a range is split in half again if Gemini's answer is cut off); images with Tesseract OCR, falling back to Gemini when Tesseract's confidence is below 60% or the result is mostly symbols. The text is split into chunks of about 1,000 characters that overlap by up to 200 characters and record their page numbers; each chunk gets a Gemini embedding (up to 100 per request). Documents longer than 30,000 characters also get a short overview written at upload. The first message in a chat sees the newest document in full if it is at most 30,000 characters; a longer document is represented by its overview plus the 8 best-matching excerpts. Later messages get the 5 best-matching excerpts, found with the same hybrid search as memory (meaning plus keywords), labelled with file name and page. Manage uploads from the document button in the chat header.
+- **Voice input**: record from the microphone and the words appear in the message box. Transcription uses Gemini's dedicated speech-to-text model (`gemini-3.5-transcribe`) in smart mode, which removes filler words and adds punctuation, with English (`en-US`) as the language hint. Recordings are not stored by Google. Silent recordings are never sent. Needs microphone permission.
+- **Accounts**: register and sign in with JWT auth, edit your display name, change your password (this signs out every other device), export your data as JSON, delete your account. Deleting an account or a conversation runs in a MongoDB transaction, so it either removes everything or nothing.
 - **Guest mode**: the app opens straight into a guest session, so you can chat without an account.
 - Conversations: create, rename, delete (with all related data), search by title. Dark mode, Markdown rendering and a copy button on replies.
 
@@ -38,8 +47,7 @@ Long-term memory is created from sub-chats merged with context and stored in Mon
 ```
 frontend (React, Vite, Tailwind)  ──REST + SSE──►  backend (Express, TypeScript)
                                                      ├─ MongoDB    conversations, messages, sub-chats, memory, documents
-                                                     ├─ Gemini     chat, summaries, embeddings, transcription, document OCR
-                                                     └─ Elasticsearch (optional) memory search index
+                                                     └─ Gemini     chat, summaries, embeddings, transcription, document OCR
 ```
 
 Backend layout: `routes` → `controllers` → `services` (`llm`, `context`, `memory`, `document`, `conversation`, `auth`) → `models`. The prompt for every reply is assembled in `services/context.service.ts`.
@@ -50,7 +58,6 @@ Backend layout: `routes` → `controllers` → `services` (`llm`, `context`, `me
 - Node.js 18+
 - MongoDB (local, or a MongoDB Atlas connection string)
 - A Gemini API key from https://aistudio.google.com/apikey
-- Elasticsearch 8 (optional)
 
 ### Backend
 ```bash
@@ -86,7 +93,10 @@ Open http://localhost:5173. You start as a guest; sign up to keep chats and enab
 | `JWT_SECRET` | yes | | Secret for signing tokens (16+ characters) |
 | `PORT` | no | `3001` | Server port |
 | `NODE_ENV` | no | `development` | `development`, `production` or `test` |
-| `GEMINI_MODEL` | no | `gemini-3.8-flash` | Model for chat, summaries, transcription and document extraction. Check Google's [model list](https://ai.google.dev/gemini-api/docs/models) if this name is retired. |
+| `GEMINI_MODEL` | no | `gemini-3.8-flash` | Model for chat replies and scanned-document extraction. Check Google's [model list](https://ai.google.dev/gemini-api/docs/models) if this name is retired. |
+| `GEMINI_TRANSCRIBE_MODEL` | no | `gemini-3.5-transcribe` | Speech-to-text model for voice input. If it is unavailable to your key, BranChat falls back to `GEMINI_MODEL`. |
+| `TRANSCRIBE_LANGUAGE` | no | `en-US` | Spoken language for voice input as a BCP-47 code (for example `en-GB`, `en-IN`). Empty means auto-detect. |
+| `GEMINI_SUMMARY_MODEL` | no | `gemini-3.5-flash-lite` | Model for summaries (chat memories, sub-chat merges). Quotas are per model, so this keeps the main model's quota for replies. |
 | `GEMINI_EMBEDDING_MODEL` | no | `gemini-embedding-001` | Embedding model |
 | `EMBEDDING_DIMENSIONS` | no | `768` | Embedding size (128-3072) |
 | `MAX_TOKENS` | no | `8192` | Max output tokens per reply |
@@ -96,15 +106,13 @@ Open http://localhost:5173. You start as a guest; sign up to keep chats and enab
 | `RATE_LIMIT_WINDOW_MS` / `RATE_LIMIT_MAX_REQUESTS` | no | 15 min / 100 | Global API rate limit per IP |
 | `LLM_RATE_LIMIT_PER_MINUTE` | no | `30` | Limit on model-backed endpoints per IP |
 | `MEMORY_TOP_K` / `MEMORY_SIMILARITY_THRESHOLD` | no | `5` / `0.6` | Memory retrieval settings |
-| `ELASTIC_URL` | no | empty | Enables the Elasticsearch search index |
-| `ELASTIC_INDEX`, `ELASTIC_USERNAME`, `ELASTIC_PASSWORD`, `ELASTIC_API_KEY` | no | `branchat-memories` | Elasticsearch settings |
 | `ADMIN_API_KEY` | no | empty | Enables `/api/admin/*`; send it as the `x-admin-key` header |
 | `LOG_LEVEL` | no | `info` | `error`, `warn`, `info` or `debug` |
 
 Frontend: `VITE_API_URL` (default `http://localhost:3001`).
 
 ### Changing embedding model or size
-Existing embeddings are not recomputed. After changing `GEMINI_EMBEDDING_MODEL` or `EMBEDDING_DIMENSIONS`, run `npm run embeddings:backfill` for messages, and delete the Elasticsearch index (if you use one) so it is recreated with the new dimensions.
+Existing embeddings are not recomputed automatically, and vectors from different models cannot be compared. After changing `GEMINI_EMBEDDING_MODEL` or `EMBEDDING_DIMENSIONS`, run `npm run embeddings:backfill -- --force` to re-embed every message and memory. Without `--force` it only embeds messages that have no embedding yet.
 
 ## API overview
 
@@ -116,9 +124,9 @@ All endpoints are under `/api` and need `Authorization: Bearer <token>` except r
 | Conversations | `GET/POST /conversations`; `GET/PATCH/DELETE /conversations/:id`; `POST /conversations/:id/messages` (`stream: true` for SSE) |
 | Sub-chats | `POST /subchats`; `GET /subchats?conversationId=`; `GET/DELETE /subchats/:id`; `POST /subchats/:id/messages`, `/merge` (`saveContext`), `/reopen` |
 | Memory | `GET /memory/list`, `/memory/status`; `POST /memory/retrieve`; `DELETE /memory/:id` |
-| Documents | `POST /documents/upload`, `/documents/search`, `/documents/clear`; `GET /documents/list`; `DELETE /documents/:id` |
-| Voice | `POST /ai/transcribe` (audio to text with Gemini) |
-| Admin | `GET /admin/usage`, `/admin/health`, `/admin/tokens`; `POST /admin/memory/cleanup` (admin key required) |
+| Documents | `POST /documents/upload` (returns 202, status `processing`), `/documents/search`, `/documents/clear`; `GET /documents/list`, `/documents/:id` (poll until `ready` or `failed`); `DELETE /documents/:id` |
+| Voice | `POST /ai/transcribe` (multipart field `audio`, up to 10 MB; returns `{ data: { text } }`) |
+| Admin | `GET /admin/usage`, `/admin/health`, `/admin/tokens`; `POST /admin/memory/cleanup?olderThanDays=90&dryRun=true` (admin key required; `dryRun` reports what would be deleted) |
 | Health | `GET /health` (no `/api` prefix) |
 
 ## Testing
@@ -128,7 +136,7 @@ cd backend && npm test          # unit tests + API integration tests (in-memory 
 cd frontend && npm test         # API client tests + UI flow tests
 cd frontend && npm run lint && npm run typecheck
 ```
-The backend tests download a MongoDB binary the first time they run. They replace Gemini with a deterministic fake, so they check how BranChat builds prompts and moves data (branching, both merge modes, memory, previous knowledge, isolation between users, deletion), not the quality of Gemini's answers. A real `GEMINI_API_KEY` is needed to try the live model.
+The backend tests download a MongoDB binary the first time they run. They replace Gemini with a deterministic fake, so they check how BranChat builds prompts and moves data (branching, both merge modes, chat and sub-chat memory, hybrid search, previous knowledge, isolation between users, deletion), not the quality of Gemini's answers. A real `GEMINI_API_KEY` is needed to try the live model.
 
 ## Deployment
 
@@ -136,7 +144,7 @@ The backend tests download a MongoDB binary the first time they run. They replac
 cd backend && npm run build && npm start
 cd frontend && npm run build        # serve frontend/dist with any static host
 ```
-Set `NODE_ENV=production`, a strong `JWT_SECRET`, and `CORS_ORIGIN` to your frontend's URL. Uploaded files are processed and deleted immediately; extracted text is stored in MongoDB.
+Set `NODE_ENV=production`, a strong `JWT_SECRET`, and `CORS_ORIGIN` to your frontend's URL. Uploaded files wait in `backend/uploads` until they are processed, then are deleted; extracted text and chunks are stored in MongoDB. Files still processing when the server stops are picked up again at the next start.
 
 ## Troubleshooting
 
@@ -145,13 +153,21 @@ Set `NODE_ENV=production`, a strong `JWT_SECRET`, and `CORS_ORIGIN` to your fron
 - **Model errors ("not found", "API key not valid")**: check `GEMINI_API_KEY` and that `GEMINI_MODEL` is available to your key.
 - **MongoDB connection error**: check `MONGODB_URI` and that MongoDB is running (`mongosh`).
 - **Port in use**: change `PORT`, or on Windows `netstat -ano | findstr :3001` then `taskkill /PID <pid> /F`; on macOS/Linux `lsof -ti:3001 | xargs kill -9`.
-- **Voice input does nothing**: the browser needs microphone permission and a secure context (`https://` or `localhost`).
+- **Voice input does nothing**: the browser needs microphone permission and a secure context (`https://` or `localhost`). Silent recordings are ignored on purpose.
+- **"You exceeded your current quota"**: Gemini's rate limit for your key. Wait a minute, or use a paid tier.
 
 ## Known limitations
-- Document search is keyword-based, not semantic.
+- Uploads are processed by an in-process queue. It survives restarts of one server (unfinished files are resumed at start-up) but not running several servers; that would need a shared job queue such as BullMQ with Redis, and shared file storage.
+- A PDF that has a text layer on some pages is read from that layer only; its scanned pages (with no text layer) are not sent to Gemini.
+- The overview of a very long document is written from a sample of at most 300,000 characters, so it can miss details. Questions are still answered from the best-matching excerpts.
+- Rebuilding a chat's memory after a sub-chat's context is removed uses the chat's last 40 messages, so points from older messages can drop out of that chat's summary.
+- Each reply sees the last 40 messages of its chat (30 in a sub-chat). The newest 10 are sent in full; older ones are cut to 4,000 characters in the prompt only (the stored messages stay complete). Messages older than the last 40 are not sent.
+- Memory and message search is an exact scan of one user's data. For a user with millions of messages it should move to a vector index (for example MongoDB Atlas Vector Search).
+- Each new reply makes one call to `GEMINI_MODEL`, two embedding calls and sometimes one call to `GEMINI_SUMMARY_MODEL`. Gemini's free tier is small (for example 20 requests per day per model on some keys), so expect quota errors on the free tier during heavy use. BranChat retries short waits automatically and otherwise shows Gemini's quota message.
 - Conversation titles come from the first message, not from the model.
-- Tokens are stored in `localStorage` and are not revocable before they expire (logout only clears the browser copy).
-- Document OCR of non-English images depends on Tesseract's English model.
+- Tokens are stored in `localStorage`. A password change revokes all of a user's tokens, but signing out only clears the token in that browser.
+- Account deletion runs in a single transaction. For an account with a very large history this can hit MongoDB's transaction size and time limits; it would then need to be done in batches.
+- Tesseract uses its English model. Non-English images usually get low confidence and are sent to Gemini, but a confident wrong reading would be kept.
 
 ## Contributing
 

@@ -9,6 +9,8 @@ export interface AuthTokenPayload {
   userId: string;
   isGuest: boolean;
   memoryOptIn?: boolean;
+  /** Must match the user's current tokenVersion, otherwise the token has been revoked. */
+  tokenVersion?: number;
 }
 
 export interface LoginCredentials {
@@ -93,6 +95,7 @@ export class AuthService {
       userId: user._id.toString(),
       isGuest: false,
       memoryOptIn: user.memoryOptIn,
+      tokenVersion: user.tokenVersion ?? 0,
     });
 
     // Return user without password
@@ -140,6 +143,7 @@ export class AuthService {
       userId: user._id.toString(),
       isGuest: false,
       memoryOptIn: user.memoryOptIn,
+      tokenVersion: user.tokenVersion ?? 0,
     });
 
     // Return user without password

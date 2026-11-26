@@ -4,7 +4,7 @@ import { Subchat, ISubchat } from '../models/Subchat';
 import { SubchatMessage } from '../models/SubchatMessage';
 import { Message } from '../models/Message';
 import { llmService } from '../services/llm.service';
-import { contextService } from '../services/context.service';
+import { contextService, capHistory } from '../services/context.service';
 import { memoryService } from '../services/memory.service';
 import { findOwnedConversation } from '../services/conversation.service';
 import { logger } from '../utils/logger';
@@ -186,10 +186,12 @@ export class SubchatsController {
           .sort({ createdAt: -1 })
           .limit(contextService.subchatHistoryLimit)
           .lean();
-        const history: LLMMessage[] = recent
-          .reverse()
-          .filter((m) => m.role === 'user' || m.role === 'assistant')
-          .map((m) => ({ role: m.role as 'user' | 'assistant', content: m.content }));
+        const history: LLMMessage[] = capHistory(
+          recent
+            .reverse()
+            .filter((m) => m.role === 'user' || m.role === 'assistant')
+            .map((m) => ({ role: m.role as 'user' | 'assistant', content: m.content }))
+        );
 
         const messages: LLMMessage[] = [{ role: 'system', content: prompt.systemPrompt }, ...history];
         const options = { maxTokens: prompt.answerAllQuestions ? 16000 : undefined };
@@ -272,22 +274,28 @@ export class SubchatsController {
   /** DELETE /api/subchats/:id - discard a sub-chat and anything it contributed to the parent conversation. */
   async deleteSubchat(req: Request, res: Response): Promise<void> {
     try {
-      const userId = req.user!.userId as string;
+      const scope = await resolveScope(req);
+      const userId = scope.userId;
       const subchat = await findOwnedSubchat(req.params.id, userId);
       if (!subchat) {
         fail(res, 404, 'SUBCHAT_NOT_FOUND', 'Sub-chat not found or access denied');
         return;
       }
 
-      await Message.deleteMany({
+      const removedContext = await Message.deleteMany({
         conversationId: subchat.conversationId,
         role: 'system',
         'metadata.kind': 'subchat_summary',
         'metadata.subchatId': subchat._id,
       });
-      await memoryService.deleteMemory(userId, subchat.id).catch(() => false);
+      await memoryService.deleteSubchatMemory(userId, subchat.id).catch(() => false);
       await SubchatMessage.deleteMany({ subchatId: subchat._id });
       await Subchat.deleteOne({ _id: subchat._id });
+
+      if (removedContext.deletedCount > 0) {
+        // Its context was part of the parent chat's memory; rebuild that without it.
+        void memoryService.summarizeConversationIfNeeded(subchat.conversationId.toString(), scope, 'subchat-removed');
+      }
 
       ok(res, { deletedSubchatId: subchat.id });
     } catch (error) {

@@ -68,7 +68,11 @@ export interface MergeSummary {
 
 export interface MemoryItem {
   id: string;
+  /** A rolling summary of a main chat, or the summary of a merged sub-chat. */
+  kind: 'conversation' | 'subchat';
   conversationId?: string;
+  /** The chat this memory belongs to (for a sub-chat: its parent chat). */
+  conversationTitle?: string;
   title?: string;
   summary: string;
   keywords: string[];
@@ -81,7 +85,14 @@ export interface DocumentInfo {
   id: string;
   filename: string;
   fileType: string;
+  /** processing: being read in the background; failed: see error. */
+  status: 'processing' | 'ready' | 'failed';
+  error?: string | null;
   totalChunks: number;
+  embeddedChunks?: number;
+  pageCount?: number | null;
+  /** True for long documents, which get a short overview written at upload. */
+  hasOverview?: boolean;
   textLength: number;
   processedAt: string;
 }

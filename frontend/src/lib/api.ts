@@ -155,8 +155,10 @@ export const authApi = {
     const res = await request('/auth/profile', { method: 'PUT', body: json({ name }) });
     return res.data.user;
   },
+  /** Changes the password. The server revokes all other sessions and returns a new token for this one. */
   async changePassword(currentPassword: string, newPassword: string): Promise<void> {
-    await request('/auth/change-password', { method: 'POST', body: json({ currentPassword, newPassword }) });
+    const res = await request('/auth/change-password', { method: 'POST', body: json({ currentPassword, newPassword }) });
+    if (res.data?.token) tokenStore.set(res.data.token);
   },
   async setMemoryOptIn(memoryOptIn: boolean): Promise<void> {
     await request('/auth/memory-settings', { method: 'PUT', body: json({ memoryOptIn }) });
@@ -271,17 +273,25 @@ export const memoryApi = {
 export const documentApi = {
   async list(conversationId: string): Promise<DocumentInfo[]> {
     const res = await request(`/documents/list?conversationId=${conversationId}`);
-    return res.documents ?? [];
+    return res.data.documents ?? [];
+  },
+  /** One document; poll this after an upload until status is "ready" or "failed". */
+  async get(documentId: string): Promise<DocumentInfo> {
+    const res = await request(`/documents/${documentId}`);
+    return res.data.document;
   },
   async remove(documentId: string): Promise<void> {
     await request(`/documents/${documentId}`, { method: 'DELETE' });
   },
-  /** Upload with progress reporting. Uses XHR because fetch has no upload progress. */
+  /**
+   * Upload with progress reporting. Uses XHR because fetch has no upload progress.
+   * The server answers 202 with status "processing"; the file is read in the background.
+   */
   upload(
     conversationId: string,
     file: File,
     onProgress: (percent: number) => void
-  ): Promise<{ id: string; filename: string }> {
+  ): Promise<DocumentInfo> {
     return new Promise((resolve, reject) => {
       const form = new FormData();
       form.append('file', file);
@@ -296,18 +306,18 @@ export const documentApi = {
       };
       xhr.onerror = () => reject(new ApiError('Cannot reach the server. Check that the backend is running.', 0));
       xhr.onload = () => {
-        let body: { document?: { id: string; filename: string }; message?: string; error?: string | { message?: string } } = {};
+        let body: { data?: { document?: DocumentInfo }; error?: { message?: string } } = {};
         try {
           body = JSON.parse(xhr.responseText);
         } catch {
           // non-JSON error body
         }
-        if (xhr.status >= 200 && xhr.status < 300 && body.document) {
-          resolve(body.document);
+        const document = body.data?.document;
+        if (xhr.status >= 200 && xhr.status < 300 && document) {
+          resolve(document);
           return;
         }
-        const nested = typeof body.error === 'object' ? body.error?.message : body.error;
-        reject(new ApiError(body.message || nested || 'Upload failed', xhr.status));
+        reject(new ApiError(body.error?.message || 'Upload failed', xhr.status));
       };
       xhr.send(form);
     });
@@ -327,6 +337,6 @@ export const voiceApi = {
       throw new ApiError('Cannot reach the server. Check that the backend is running.', 0);
     }
     if (!res.ok) throw await parseError(res);
-    return (await res.json()).text as string;
+    return (await res.json()).data.text as string;
   },
 };

@@ -6,17 +6,24 @@ import { memoryService } from './memory.service';
 import { documentService } from './document.service';
 import { logger } from '../utils/logger';
 import { LLMMessage } from '../types';
-import { cosineSimilarity, truncate } from '../utils/text';
+import { HybridRanker } from '../utils/ranking';
+import { truncate } from '../utils/text';
+import { pageLabel } from '../utils/chunking';
+import type { DocumentChunk } from './document.service';
 import { toUserQueryId } from '../utils/ids';
 
 const LIMITS = {
   historyMessages: 40, // recent user/assistant messages sent to the model
+  historyFullMessages: 10, // the newest messages are always sent in full
+  historyOlderMaxChars: 4000, // older messages are cut to this length so long answers cannot bloat the prompt
   memoryHits: 5, // merged sub-chat memories from other conversations
-  pastMessageHits: 6, // semantically similar messages from other conversations
-  pastMessageScan: 500, // how many embedded past messages to rank
+  pastMessageHits: 6, // best-matching messages from other conversations
   pastMessageThreshold: 0.55,
   recentConversations: 3, // always-on digest of the latest other conversations
   documentChunks: 5,
+  firstMessageChunks: 8, // excerpts sent with the overview on the first message about a long document
+  fullTextMaxChars: 30_000, // documents up to this length are sent in full on the first message (about 8,000 tokens)
+  answerAllMaxChars: 300_000, // cap for "answer every question in the document"
   subchatHistoryMessages: 30,
 };
 
@@ -28,6 +35,34 @@ export interface UserScope {
   userId: string;
   isGuest: boolean;
   memoryOptIn: boolean;
+}
+
+/** Messages shorter than this are not worth storing an embedding for. */
+const MIN_EMBED_LENGTH = 20;
+
+/**
+ * The embedding of one piece of text, computed at most once and shared by everything that
+ * needs it during a request (storing it on the message, memory search, past-message search).
+ * Resolves to undefined if the embedding call fails, so callers fall back to keyword search.
+ */
+export type SharedEmbedding = Promise<number[] | undefined>;
+
+/**
+ * Keep the newest `keepFull` messages intact and cut every older one to `maxChars`,
+ * so a few very long answers cannot make the prompt huge. Input and output are in
+ * chronological order (oldest first).
+ */
+export function capHistory(
+  messages: LLMMessage[],
+  keepFull: number = LIMITS.historyFullMessages,
+  maxChars: number = LIMITS.historyOlderMaxChars
+): LLMMessage[] {
+  const firstFull = Math.max(0, messages.length - keepFull);
+  return messages.map((m, i) =>
+    i >= firstFull || m.content.length <= maxChars
+      ? m
+      : { ...m, content: `${m.content.slice(0, maxChars)}\n\n[... earlier message shortened ...]` }
+  );
 }
 
 export interface BuiltPrompt {
@@ -55,7 +90,7 @@ export class ContextService {
       .limit(limit)
       .lean();
 
-    return messages.reverse().map((m) => ({ role: m.role as 'user' | 'assistant', content: m.content }));
+    return capHistory(messages.reverse().map((m) => ({ role: m.role as 'user' | 'assistant', content: m.content })));
   }
 
   /**
@@ -88,9 +123,12 @@ export class ContextService {
   async getPreviousKnowledge(
     scope: UserScope,
     conversationId: string,
-    query: string
+    query: string,
+    queryEmbedding: SharedEmbedding = this.embedOnce(query)
   ): Promise<{ text: string | null; memories: number; pastMessages: number }> {
     const sections: string[] = [];
+    // One embedding of the question, used for both searches below.
+    const embedding = await queryEmbedding;
     let memories = 0;
     let pastMessages = 0;
 
@@ -99,16 +137,21 @@ export class ContextService {
       const hits = await memoryService.searchMemories(query, scope.userId, {
         topK: LIMITS.memoryHits,
         excludeConversationId: conversationId,
+        queryEmbedding: embedding ?? null,
       });
       if (hits.length > 0) {
         memories = hits.length;
         const lines = hits.map((h, i) => {
-          const parts = [`${i + 1}. ${h.title ? `[${h.title}] ` : ''}${h.summary}`];
+          const label =
+            h.kind === 'conversation'
+              ? `Chat: ${h.title}`
+              : `Sub-chat of "${h.conversationTitle ?? 'an earlier chat'}": ${h.title}`;
+          const parts = [`${i + 1}. [${label}] ${h.summary}`];
           if (h.actions.length) parts.push(`   Decisions/actions: ${h.actions.join('; ')}`);
           if (h.artifacts.length) parts.push(`   Artifacts: ${h.artifacts.join('; ')}`);
           return parts.join('\n');
         });
-        sections.push(`LONG-TERM MEMORY (from the user's earlier sub-chats):\n${lines.join('\n')}`);
+        sections.push(`LONG-TERM MEMORY (summaries of the user's earlier chats and sub-chats):\n${lines.join('\n')}`);
       }
     }
 
@@ -125,35 +168,36 @@ export class ContextService {
     if (otherConversations.length > 0) {
       const titleById = new Map(otherConversations.map((c) => [c._id.toString(), c.title]));
       try {
-        const queryEmbedding = await llmService.createEmbedding(query);
-        const candidates = await Message.find({
+        // Every user and assistant message from the user's other conversations is considered,
+        // streamed in batches so memory use stays flat however long the history is.
+        const ranker = new HybridRanker<{ role: string; content: string; conversationId: string }>({
+          query,
+          queryEmbedding: embedding,
+          k: LIMITS.pastMessageHits,
+          semanticThreshold: LIMITS.pastMessageThreshold,
+        });
+        const cursor = Message.find({
           conversationId: { $in: otherConversations.map((c) => c._id) },
           role: { $in: ['user', 'assistant'] },
-          'embedding.0': { $exists: true },
         })
-          .select('+embedding')
-          .sort({ createdAt: -1 })
-          .limit(LIMITS.pastMessageScan)
-          .lean();
+          .select('+embedding role content conversationId')
+          .lean()
+          .cursor({ batchSize: 200 });
+        for await (const m of cursor) {
+          ranker.add({ role: m.role, content: m.content, conversationId: m.conversationId.toString() }, m.embedding, m.content);
+        }
 
-        const ranked = candidates
-          .map((m) => ({ m, score: cosineSimilarity(queryEmbedding, m.embedding ?? []) }))
-          .filter((x) => x.score >= LIMITS.pastMessageThreshold)
-          .sort((a, b) => b.score - a.score)
-          .slice(0, LIMITS.pastMessageHits);
-
+        const ranked = ranker.results();
         if (ranked.length > 0) {
           pastMessages = ranked.length;
           const lines = ranked.map(
-            ({ m }) =>
-              `- (${titleById.get(m.conversationId.toString()) ?? 'Earlier chat'}) ${
-                m.role === 'user' ? 'User' : 'Assistant'
-              }: ${truncate(m.content, 600)}`
+            ({ item }) =>
+              `- (${titleById.get(item.conversationId) ?? 'Earlier chat'}) ${item.role === 'user' ? 'User' : 'Assistant'}: ${truncate(item.content, 600)}`
           );
           sections.push(`RELEVANT EARLIER MESSAGES:\n${lines.join('\n')}`);
         }
       } catch (error) {
-        logger.warn('Semantic search over past conversations failed', { error });
+        logger.warn('Search over past conversations failed', { error });
       }
 
       // 3. Digest of the latest conversations (helps with "what did we talk about?" questions)
@@ -188,56 +232,89 @@ export class ContextService {
     };
   }
 
-  /** Context from uploaded documents for this conversation (or all of the user's, with previous knowledge). */
+  /**
+   * Context from uploaded documents: this conversation's documents, or, in a chat that uses
+   * previous knowledge and has none, the user's documents from earlier chats.
+   * `getEmbedding` returns the question's shared embedding; it is only called if a search runs.
+   */
   async getDocumentContext(
     conversation: IConversation,
     userId: string,
     query: string,
-    isFirstMessage: boolean
+    isFirstMessage: boolean,
+    getEmbedding: () => SharedEmbedding = () => this.embedOnce(query)
   ): Promise<{ text: string | null; answerAllQuestions: boolean }> {
     try {
       const conversationId = conversation.id as string;
-      const docs = await documentService.getConversationDocuments(conversationId);
+      // Newest first, without the full text: it is loaded below only when the prompt uses it.
+      const all = await documentService.getConversationDocuments(conversationId);
+      const docs = all.filter((d) => d.status === 'ready');
+      const processing = all.filter((d) => d.status === 'processing').map((d) => `"${d.filename}"`);
+      // Tell the model about files that are not ready, so it does not pretend to have read them.
+      const pendingNote = processing.length
+        ? `\n\nNote: ${processing.join(', ')} ${processing.length === 1 ? 'is' : 'are'} still being processed and cannot be read yet. If the user asks about ${processing.length === 1 ? 'it' : 'them'}, say so and ask them to try again in a moment.`
+        : '';
       const answerAll = ANSWER_ALL_REGEX.test(query);
+      const formatChunks = (chunks: DocumentChunk[]) =>
+        chunks
+          .map((c, i) => {
+            const where = pageLabel(c.pageStart, c.pageEnd);
+            return `[Excerpt ${i + 1}: ${c.filename}${where ? `, ${where}` : ''}]\n${c.content}`;
+          })
+          .join('\n\n---\n\n');
+      const search = async (k: number) =>
+        documentService.searchDocuments(query, conversationId, k, (await getEmbedding()) ?? null);
 
       if (docs.length > 0) {
-        const latest = docs[docs.length - 1];
+        const latest = docs[0];
 
         if (answerAll) {
+          const cut = latest.textLength > LIMITS.answerAllMaxChars;
+          const text = await documentService.getDocumentText(latest.id, LIMITS.answerAllMaxChars);
           return {
             answerAllQuestions: true,
-            text: `DOCUMENT CONTEXT: The user uploaded a document containing questions and wants every question answered.\n\n[Document: ${latest.filename}]\n${latest.extractedText}\n\nInstructions: identify every question in the document, answer each one in order using your own knowledge (format "Question N: ... / Answer: ..."), do not skip any, and finish by confirming how many questions you answered.`,
+            text: `DOCUMENT CONTEXT: The user uploaded a document containing questions and wants every question answered.\n\n[Document: ${latest.filename}]\n${text}${cut ? '\n\n[The document continues but was too long to include in full. Answer the questions shown, then tell the user the rest was cut off.]' : ''}\n\nInstructions: identify every question in the document, answer each one in order using your own knowledge (format "Question N: ... / Answer: ..."), do not skip any, and finish by confirming how many questions you answered.${pendingNote}`,
           };
         }
 
-        if (isFirstMessage) {
+        if (isFirstMessage && latest.textLength <= LIMITS.fullTextMaxChars) {
+          const text = await documentService.getDocumentText(latest.id);
           return {
             answerAllQuestions: false,
-            text: `DOCUMENT CONTEXT: The user uploaded "${latest.filename}". Full content:\n\n${latest.extractedText}`,
+            text: `DOCUMENT CONTEXT: The user uploaded "${latest.filename}". Full content (pages are marked "--- Page N ---"; cite page numbers when you use them):\n\n${text}${pendingNote}`,
           };
         }
 
-        const chunks = await documentService.searchDocuments(query, conversationId, LIMITS.documentChunks);
-        if (chunks.length > 0) {
-          const body = chunks.map((c, i) => `[Document ${i + 1}: ${c.filename}]\n${c.content}`).join('\n\n---\n\n');
+        // A long document's first message, or any later message: the overview (if any) plus the best excerpts.
+        const chunks = await search(isFirstMessage ? LIMITS.firstMessageChunks : LIMITS.documentChunks);
+        const overview =
+          isFirstMessage && latest.overview
+            ? `Overview of "${latest.filename}"${latest.pageCount ? ` (${latest.pageCount} pages)` : ''}:\n${latest.overview}\n\n`
+            : '';
+        if (chunks.length > 0 || overview) {
           return {
             answerAllQuestions: false,
-            text: `DOCUMENT CONTEXT: Relevant content from the user's uploaded documents:\n\n${body}`,
+            text: `DOCUMENT CONTEXT: ${overview}${chunks.length ? `The most relevant excerpts from the user's uploaded documents (cite the file and page when you use them):\n\n${formatChunks(chunks)}` : ''}${pendingNote}`,
           };
         }
+        const beginning = latest.overview ? '' : truncate(await documentService.getDocumentText(latest.id, 2001), 2000);
         return {
           answerAllQuestions: false,
-          text: `DOCUMENT CONTEXT: The user uploaded "${latest.filename}". Preview:\n\n${truncate(latest.extractedText, 2000)}`,
+          text: `DOCUMENT CONTEXT: The user uploaded "${latest.filename}". Nothing in it matched this question closely; here is ${latest.overview ? 'an overview' : 'its beginning'}:\n\n${latest.overview ?? beginning}${pendingNote}`,
         };
       }
 
+      if (pendingNote) {
+        return { answerAllQuestions: false, text: `DOCUMENT CONTEXT:${pendingNote}` };
+      }
+
       if (conversation.usePreviousKnowledge) {
-        const chunks = await documentService.searchAllUserDocuments(query, userId, LIMITS.documentChunks);
+        const embedding = await getEmbedding();
+        const chunks = await documentService.searchAllUserDocuments(query, userId, LIMITS.documentChunks, embedding ?? null);
         if (chunks.length > 0) {
-          const body = chunks.map((c, i) => `[Document ${i + 1}: ${c.filename}]\n${c.content}`).join('\n\n---\n\n');
           return {
             answerAllQuestions: false,
-            text: `DOCUMENT CONTEXT (from documents uploaded in earlier conversations):\n\n${body}`,
+            text: `DOCUMENT CONTEXT (excerpts from documents uploaded in earlier conversations):\n\n${formatChunks(chunks)}`,
           };
         }
       }
@@ -252,11 +329,15 @@ export class ContextService {
     conversation: IConversation,
     scope: UserScope,
     query: string,
-    isFirstMessage: boolean
+    isFirstMessage: boolean,
+    queryEmbedding?: SharedEmbedding
   ): Promise<BuiltPrompt> {
     const conversationId = conversation.id as string;
     const parts: string[] = [BASE_SYSTEM_PROMPT];
     const meta = { subchatSummaries: 0, memories: 0, pastMessages: 0, documents: false };
+    // The question's embedding is computed at most once and only if a search needs it.
+    let shared = queryEmbedding;
+    const getEmbedding = () => (shared ??= this.embedOnce(query));
 
     const merged = await this.getMergedSubchatContext(conversationId);
     if (merged.text) {
@@ -265,7 +346,7 @@ export class ContextService {
     }
 
     if (conversation.usePreviousKnowledge) {
-      const previous = await this.getPreviousKnowledge(scope, conversationId, query);
+      const previous = await this.getPreviousKnowledge(scope, conversationId, query, getEmbedding());
       if (previous.text) parts.push(previous.text);
       meta.memories = previous.memories;
       meta.pastMessages = previous.pastMessages;
@@ -273,7 +354,7 @@ export class ContextService {
       parts.push('This is a fresh chat. Answer using only this conversation and general knowledge.');
     }
 
-    const docs = await this.getDocumentContext(conversation, scope.userId, query, isFirstMessage);
+    const docs = await this.getDocumentContext(conversation, scope.userId, query, isFirstMessage, getEmbedding);
     if (docs.text) {
       parts.push(docs.text);
       meta.documents = true;
@@ -293,6 +374,9 @@ export class ContextService {
     const { conversation, scope, selectedText, parentMessageId, query } = params;
     const conversationId = conversation.id as string;
     const meta = { subchatSummaries: 0, memories: 0, pastMessages: 0, documents: false };
+    // Sub-chat messages are not stored with embeddings, so embed the question only if a search needs it.
+    let shared: SharedEmbedding | undefined;
+    const getEmbedding = () => (shared ??= this.embedOnce(query));
     const parts: string[] = [
       `${BASE_SYSTEM_PROMPT}\n\nYou are now in a focused SUB-CHAT. The user branched off from the main conversation to explore one point in depth. Stay focused on that point, go deeper than the main answer did, and keep answers clear and well organised.`,
     ];
@@ -325,13 +409,13 @@ export class ContextService {
     }
 
     if (conversation.usePreviousKnowledge) {
-      const previous = await this.getPreviousKnowledge(scope, conversationId, query);
+      const previous = await this.getPreviousKnowledge(scope, conversationId, query, getEmbedding());
       if (previous.text) parts.push(previous.text);
       meta.memories = previous.memories;
       meta.pastMessages = previous.pastMessages;
     }
 
-    const docs = await this.getDocumentContext(conversation, scope.userId, query, false);
+    const docs = await this.getDocumentContext(conversation, scope.userId, query, false, getEmbedding);
     if (docs.text) {
       parts.push(docs.text);
       meta.documents = true;
@@ -344,25 +428,41 @@ export class ContextService {
     return LIMITS.subchatHistoryMessages;
   }
 
-  /** Generate and store an embedding for a message without blocking the request. */
-  scheduleEmbedding(messageId: string, content: string, role: string): void {
-    if (role === 'system' || content.length < 20) return;
-    setImmediate(async () => {
+  /**
+   * Start embedding a text now and return the pending result. It runs in the background:
+   * callers only wait if and when they need the numbers. Never rejects.
+   */
+  embedOnce(text: string): SharedEmbedding {
+    if (!text.trim()) return Promise.resolve(undefined);
+    return llmService.createEmbedding(text).catch((error) => {
+      logger.warn('Embedding failed', { error });
+      return undefined;
+    });
+  }
+
+  /**
+   * Store a message's embedding once it is ready, without blocking the request.
+   * Pass the embedding already computed for this text (for example by the search) to avoid a second call.
+   */
+  storeEmbedding(messageId: string, content: string, role: string, embedding?: SharedEmbedding): void {
+    if (role === 'system' || content.length < MIN_EMBED_LENGTH) return;
+    const pending = embedding ?? this.embedOnce(content);
+    void pending.then(async (vector) => {
+      if (!vector) return;
       try {
-        const embedding = await llmService.createEmbedding(content);
-        await Message.updateOne({ _id: messageId }, { $set: { embedding } });
+        await Message.updateOne({ _id: messageId }, { $set: { embedding: vector } });
       } catch (error) {
-        logger.warn('Failed to embed message', { messageId, error });
+        logger.warn('Failed to store message embedding', { messageId, error });
       }
     });
   }
 
-  /** Embed all messages of a conversation that do not have an embedding yet. */
-  async batchGenerateEmbeddings(conversationId: string): Promise<void> {
+  /** Embed the messages of a conversation that have no embedding yet (or all of them with force). */
+  async batchGenerateEmbeddings(conversationId: string, force = false): Promise<void> {
     const messages = await Message.find({
       conversationId,
       role: { $ne: 'system' },
-      embedding: { $exists: false },
+      ...(force ? {} : { embedding: { $exists: false } }),
     })
       .select('_id content role')
       .lean();

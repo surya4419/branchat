@@ -54,6 +54,66 @@ describe('friendlyError', () => {
   });
 });
 
+describe('withRetry', () => {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const { withRetry } = require('../src/services/llm.service');
+  const rateLimited = (message = 'quota exceeded') => Object.assign(new Error(message), { status: 429 });
+
+  it('retries a rate-limited call and returns the eventual result', async () => {
+    let calls = 0;
+    const result = await withRetry(async () => {
+      calls++;
+      if (calls < 2) throw rateLimited('Please retry in 0.01s');
+      return 'ok';
+    }, 'test');
+    expect(result).toBe('ok');
+    expect(calls).toBe(2);
+  });
+
+  it('does not retry permanent errors', async () => {
+    let calls = 0;
+    await expect(
+      withRetry(async () => {
+        calls++;
+        throw Object.assign(new Error('bad key'), { status: 400 });
+      }, 'test')
+    ).rejects.toThrow('bad key');
+    expect(calls).toBe(1);
+  });
+
+  it('gives up at once when Gemini asks for a long wait', async () => {
+    let calls = 0;
+    await expect(
+      withRetry(async () => {
+        calls++;
+        throw rateLimited('"retryDelay": "45s"');
+      }, 'test')
+    ).rejects.toThrow();
+    expect(calls).toBe(1);
+  });
+});
+
+describe('capHistory', () => {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const { capHistory } = require('../src/services/context.service');
+  const msg = (content: string) => ({ role: 'assistant', content });
+
+  it('cuts only messages older than the newest keepFull, and only if they are too long', () => {
+    const input = [msg('x'.repeat(50)), msg('short'), msg('y'.repeat(50)), msg('z'.repeat(50))];
+    const out = capHistory(input, 2, 10);
+    expect(out[0].content.startsWith('x'.repeat(10))).toBe(true);
+    expect(out[0].content).toContain('shortened');
+    expect(out[1].content).toBe('short'); // old but already short
+    expect(out[2].content).toBe('y'.repeat(50)); // newest two kept in full
+    expect(out[3].content).toBe('z'.repeat(50));
+  });
+
+  it('leaves short histories alone', () => {
+    const input = [msg('a'.repeat(100)), msg('b')];
+    expect(capHistory(input, 10, 10)).toEqual(input);
+  });
+});
+
 describe('toGeminiRequest', () => {
   // eslint-disable-next-line @typescript-eslint/no-var-requires
   const { toGeminiRequest } = require('../src/services/llm.service');

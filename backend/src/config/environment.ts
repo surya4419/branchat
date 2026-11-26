@@ -12,16 +12,16 @@ const envSchema = Joi.object({
   // Database
   MONGODB_URI: Joi.string().required(),
 
-  // Elasticsearch is optional. Without it, memory is stored and searched in MongoDB.
-  ELASTIC_URL: Joi.string().uri().optional().allow(''),
-  ELASTIC_INDEX: Joi.string().default('branchat-memories'),
-  ELASTIC_USERNAME: Joi.string().optional().allow(''),
-  ELASTIC_PASSWORD: Joi.string().optional().allow(''),
-  ELASTIC_API_KEY: Joi.string().optional().allow(''),
-
   // Gemini AI
   GEMINI_API_KEY: Joi.string().required(),
   GEMINI_MODEL: Joi.string().default('gemini-3.8-flash'),
+  // Used for summaries (chat memories and sub-chat merges). Gemini quotas are per model, so a
+  // lighter model here keeps the main model's quota for replies.
+  GEMINI_SUMMARY_MODEL: Joi.string().default('gemini-3.5-flash-lite'),
+  // Dedicated speech-to-text model used for voice input.
+  GEMINI_TRANSCRIBE_MODEL: Joi.string().default('gemini-3.5-transcribe'),
+  // BCP-47 language of voice input (for example en-US, en-GB, en-IN). Empty = auto-detect.
+  TRANSCRIBE_LANGUAGE: Joi.string().allow('').default('en-US'),
   GEMINI_EMBEDDING_MODEL: Joi.string().default('gemini-embedding-001'),
   EMBEDDING_DIMENSIONS: Joi.number().integer().min(128).max(3072).default(768),
 
@@ -69,16 +69,12 @@ export const config = {
   database: {
     uri: envVars.MONGODB_URI as string,
   },
-  elastic: {
-    url: (envVars.ELASTIC_URL || undefined) as string | undefined,
-    index: envVars.ELASTIC_INDEX as string,
-    username: (envVars.ELASTIC_USERNAME || undefined) as string | undefined,
-    password: (envVars.ELASTIC_PASSWORD || undefined) as string | undefined,
-    apiKey: (envVars.ELASTIC_API_KEY || undefined) as string | undefined,
-  },
   gemini: {
     apiKey: envVars.GEMINI_API_KEY as string,
     model: envVars.GEMINI_MODEL as string,
+    summaryModel: envVars.GEMINI_SUMMARY_MODEL as string,
+    transcribeModel: envVars.GEMINI_TRANSCRIBE_MODEL as string,
+    transcribeLanguage: envVars.TRANSCRIBE_LANGUAGE as string,
     embeddingModel: envVars.GEMINI_EMBEDDING_MODEL as string,
     embeddingDimensions: envVars.EMBEDDING_DIMENSIONS as number,
     maxTokens: envVars.MAX_TOKENS as number,

@@ -38,7 +38,7 @@ export function SecurityModal({ isOpen, onClose }: SecurityModalProps) {
     setSaving(true);
     try {
       await authApi.changePassword(currentPassword, newPassword);
-      showToast('Password changed');
+      showToast('Password changed. Other devices have been signed out.');
       close();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to change password');

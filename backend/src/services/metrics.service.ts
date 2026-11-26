@@ -44,6 +44,8 @@ export interface MemoryCleanupResult {
   orphanedSummaries: number;
   oldEntries: number;
   totalProcessed: number;
+  /** True when nothing was deleted and the counts are what would be deleted. */
+  dryRun: boolean;
 }
 
 class MetricsService {
@@ -117,7 +119,7 @@ class MetricsService {
         // Total merges (resolved subchats) in date range
         Subchat.countDocuments({
           status: 'resolved',
-          mergedAt: { $gte: startDate, $lte: endDate },
+          resolvedAt: { $gte: startDate, $lte: endDate },
         }),
 
         // Total memory entries in date range
@@ -163,53 +165,52 @@ class MetricsService {
   /**
    * Clean up old and orphaned memory entries
    */
-  async cleanupMemory(olderThanDays: number = 90): Promise<MemoryCleanupResult> {
+  async cleanupMemory(olderThanDays: number = 90, dryRun = false): Promise<MemoryCleanupResult> {
     try {
-      logger.info('Starting memory cleanup', { olderThanDays });
+      logger.info('Starting memory cleanup', { olderThanDays, dryRun });
 
       const cutoffDate = new Date();
       cutoffDate.setDate(cutoffDate.getDate() - olderThanDays);
 
-      // Find orphaned summaries (summaries without corresponding subchats)
-      const orphanedSummaries = await Summary.aggregate([
-        {
-          $lookup: {
-            from: 'subchats',
-            localField: 'subchatId',
-            foreignField: '_id',
-            as: 'subchat',
-          },
-        },
-        {
-          $match: {
-            subchat: { $size: 0 },
-          },
-        },
-        {
-          $project: { _id: 1 },
-        },
-      ]);
+      // Orphans: sub-chat memories whose sub-chat is gone, and conversation memories whose conversation is gone
+      const findOrphans = (kind: 'subchat' | 'conversation', from: string, localField: string) =>
+        Summary.aggregate([
+          { $match: { kind } },
+          { $lookup: { from, localField, foreignField: '_id', as: 'source' } },
+          { $match: { source: { $size: 0 } } },
+          { $project: { _id: 1 } },
+        ]);
+      const orphanedSummaries = [
+        ...(await findOrphans('subchat', 'subchats', 'subchatId')),
+        ...(await findOrphans('conversation', 'conversations', 'conversationId')),
+      ];
 
-      // Find old entries
-      const oldSummaries = await Summary.find({
-        createdAt: { $lt: cutoffDate },
-      }).select('_id');
+      const orphanIds = orphanedSummaries.map((s) => s._id);
+      const oldFilter = { createdAt: { $lt: cutoffDate }, _id: { $nin: orphanIds } };
 
-      // Delete orphaned summaries
-      const orphanedResult = await Summary.deleteMany({
-        _id: { $in: orphanedSummaries.map(s => s._id) },
-      });
+      if (dryRun) {
+        const oldCount = await Summary.countDocuments(oldFilter);
+        const result: MemoryCleanupResult = {
+          deletedEntries: orphanIds.length + oldCount,
+          orphanedSummaries: orphanIds.length,
+          oldEntries: oldCount,
+          totalProcessed: orphanIds.length + oldCount,
+          dryRun: true,
+        };
+        logger.info('Memory cleanup dry run', result);
+        return result;
+      }
 
-      // Delete old summaries
-      const oldResult = await Summary.deleteMany({
-        createdAt: { $lt: cutoffDate },
-      });
+      // Count each memory once: orphans first, then old entries that are not orphans.
+      const orphanedResult = await Summary.deleteMany({ _id: { $in: orphanIds } });
+      const oldResult = await Summary.deleteMany(oldFilter);
 
       const result: MemoryCleanupResult = {
         deletedEntries: orphanedResult.deletedCount + oldResult.deletedCount,
         orphanedSummaries: orphanedResult.deletedCount,
         oldEntries: oldResult.deletedCount,
-        totalProcessed: orphanedSummaries.length + oldSummaries.length,
+        totalProcessed: orphanedResult.deletedCount + oldResult.deletedCount,
+        dryRun: false,
       };
 
       logger.info('Memory cleanup completed', result);

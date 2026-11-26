@@ -1,6 +1,6 @@
 import { Request, Response } from 'express';
 import { metricsService, UsageStats, MemoryCleanupResult } from '../services/metrics.service';
-import { AuthenticatedRequest, ApiResponse } from '../types';
+import { ApiResponse } from '../types';
 import { logger } from '../utils/logger';
 import { config } from '../config/environment';
 
@@ -82,7 +82,7 @@ class AdminController {
       logger.info('Generating usage statistics', {
         startDate: start.toISOString(),
         endDate: end.toISOString(),
-        requestedBy: (req as AuthenticatedRequest).user?.id,
+        requestedBy: req.user?.userId,
       });
 
       const stats: UsageStats = await metricsService.getUsageStats(start, end);
@@ -96,7 +96,7 @@ class AdminController {
     } catch (error) {
       logger.error('Failed to get usage statistics', {
         error: error instanceof Error ? error.message : 'Unknown error',
-        requestedBy: (req as AuthenticatedRequest).user?.id,
+        requestedBy: req.user?.userId,
       });
 
       res.status(500).json({
@@ -137,34 +137,14 @@ class AdminController {
       logger.info('Starting memory cleanup', {
         olderThanDays: days,
         dryRun: isDryRun,
-        requestedBy: (req as AuthenticatedRequest).user?.id,
+        requestedBy: req.user?.userId,
       });
 
-      if (isDryRun) {
-        // For dry run, we'll simulate the cleanup without actually deleting
-        // This is a simplified version - in a real implementation, you'd want
-        // to run the same queries but without the actual delete operations
-        res.json({
-          success: true,
-          data: {
-            dryRun: true,
-            message: 'Dry run completed. No data was actually deleted.',
-            estimatedDeletions: {
-              deletedEntries: 0,
-              orphanedSummaries: 0,
-              oldEntries: 0,
-              totalProcessed: 0,
-            },
-          },
-        });
-        return;
-      }
-
-      const result: MemoryCleanupResult = await metricsService.cleanupMemory(days);
+      const result: MemoryCleanupResult = await metricsService.cleanupMemory(days, isDryRun);
 
       logger.info('Memory cleanup completed', {
         result,
-        requestedBy: (req as AuthenticatedRequest).user?.id,
+        requestedBy: req.user?.userId,
       });
 
       const response: ApiResponse<MemoryCleanupResult> = {
@@ -176,7 +156,7 @@ class AdminController {
     } catch (error) {
       logger.error('Memory cleanup failed', {
         error: error instanceof Error ? error.message : 'Unknown error',
-        requestedBy: (req as AuthenticatedRequest).user?.id,
+        requestedBy: req.user?.userId,
       });
 
       res.status(500).json({
@@ -197,7 +177,7 @@ class AdminController {
   async getSystemHealth(req: Request, res: Response): Promise<void> {
     try {
       logger.info('Getting system health', {
-        requestedBy: (req as AuthenticatedRequest).user?.id,
+        requestedBy: req.user?.userId,
       });
 
       // Get current token statistics
@@ -217,7 +197,6 @@ class AdminController {
         tokens: tokenStats,
         features: {
           guestModeEnabled: config.guest.allowed,
-          elasticSearchEnabled: !!config.elastic?.url,
           geminiConfigured: !!config.gemini?.apiKey,
         },
       };
@@ -231,7 +210,7 @@ class AdminController {
     } catch (error) {
       logger.error('Failed to get system health', {
         error: error instanceof Error ? error.message : 'Unknown error',
-        requestedBy: (req as AuthenticatedRequest).user?.id,
+        requestedBy: req.user?.userId,
       });
 
       res.status(500).json({
@@ -252,7 +231,7 @@ class AdminController {
   async getTokenStats(req: Request, res: Response): Promise<void> {
     try {
       logger.info('Getting token statistics', {
-        requestedBy: (req as AuthenticatedRequest).user?.id,
+        requestedBy: req.user?.userId,
       });
 
       const tokenStats = metricsService.getCurrentTokenStats();
@@ -266,7 +245,7 @@ class AdminController {
     } catch (error) {
       logger.error('Failed to get token statistics', {
         error: error instanceof Error ? error.message : 'Unknown error',
-        requestedBy: (req as AuthenticatedRequest).user?.id,
+        requestedBy: req.user?.userId,
       });
 
       res.status(500).json({

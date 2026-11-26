@@ -2,14 +2,14 @@ import app from './app';
 import { config } from './config/environment';
 import { logger } from './utils/logger';
 import { initializeDatabases, closeDatabases } from './config/database';
-import { memoryService } from './services/memory.service';
+import { documentService } from './services/document.service';
 
 // Initialize databases before starting server
 async function startServer() {
   try {
     await initializeDatabases();
-    // Optional Elasticsearch index for memory search. Never blocks startup.
-    await memoryService.initialize();
+    // Uploads interrupted by a restart are resumed (if their file is still there) or marked failed.
+    await documentService.recoverInterrupted().catch((error) => logger.warn('Upload recovery failed', { error }));
     
     const server = app.listen(config.port, () => {
       logger.info(`Server running on port ${config.port}`, {

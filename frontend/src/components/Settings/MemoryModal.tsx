@@ -9,7 +9,7 @@ interface MemoryModalProps {
   onClose: () => void;
 }
 
-/** Shows what BranChat remembers from merged sub-chats and lets the user delete entries. */
+/** Shows what BranChat remembers (summaries of chats and merged sub-chats) and lets the user delete entries. */
 export function MemoryModal({ isOpen, onClose }: MemoryModalProps) {
   const [memories, setMemories] = useState<MemoryItem[]>([]);
   const [loading, setLoading] = useState(false);
@@ -60,8 +60,8 @@ export function MemoryModal({ isOpen, onClose }: MemoryModalProps) {
 
         <div className="p-6 overflow-y-auto space-y-3">
           <p className="text-sm text-gray-600 dark:text-gray-400">
-            When you merge a sub-chat with context, BranChat remembers its summary, decisions and artifacts. Chats started with
-            "Use previous knowledge" can draw on these.
+            BranChat keeps a summary of each chat you have, and of every sub-chat you merge with context, including decisions and
+            artifacts. Chats started with "Use previous knowledge" can draw on these.
           </p>
 
           {loading && (
@@ -72,7 +72,7 @@ export function MemoryModal({ isOpen, onClose }: MemoryModalProps) {
           {error && <p className="text-sm text-red-500">{error}</p>}
           {!loading && !error && memories.length === 0 && (
             <p className="text-center text-sm text-gray-500 dark:text-gray-400 py-8">
-              Nothing remembered yet. Merge a sub-chat with context to create a memory.
+              Nothing remembered yet. Memories appear after a few messages in a chat, or when you merge a sub-chat with context.
             </p>
           )}
 
@@ -80,8 +80,16 @@ export function MemoryModal({ isOpen, onClose }: MemoryModalProps) {
             <div key={memory.id} className="p-4 bg-gray-50 dark:bg-gray-900/40 rounded-lg border border-gray-200 dark:border-gray-700">
               <div className="flex items-start justify-between gap-3">
                 <div className="min-w-0">
-                  {memory.title && (
-                    <p className="text-sm font-medium text-gray-900 dark:text-gray-100 truncate">{memory.title}</p>
+                  <div className="flex items-center gap-2">
+                    <span className="px-1.5 py-0.5 text-[10px] uppercase tracking-wide rounded bg-gray-200 dark:bg-gray-700 text-gray-600 dark:text-gray-300 flex-shrink-0">
+                      {memory.kind === 'conversation' ? 'Chat' : 'Sub-chat'}
+                    </span>
+                    {memory.title && (
+                      <p className="text-sm font-medium text-gray-900 dark:text-gray-100 truncate">{memory.title}</p>
+                    )}
+                  </div>
+                  {memory.kind === 'subchat' && memory.conversationTitle && (
+                    <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5 truncate">From the chat "{memory.conversationTitle}"</p>
                   )}
                   <p className="text-sm text-gray-700 dark:text-gray-300 mt-1 whitespace-pre-wrap">{memory.summary}</p>
                   {memory.actions.length > 0 && (

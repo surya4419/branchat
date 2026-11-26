@@ -6,12 +6,14 @@ import { Message } from '../models/Message';
 import { Subchat } from '../models/Subchat';
 import { SubchatMessage } from '../models/SubchatMessage';
 import { DocumentModel } from '../models/Document';
+import { DocumentChunkModel } from '../models/DocumentChunk';
 import { authService } from '../services/auth.service';
 import { memoryService } from '../services/memory.service';
 import { deleteConversationCascade } from '../services/conversation.service';
 import { logger } from '../utils/logger';
 import { fail, ok } from '../utils/http';
 import { toUserQueryId } from '../utils/ids';
+import { withTransaction } from '../utils/transaction';
 
 const profileSchema = Joi.object({ name: Joi.string().trim().min(1).max(100).required() });
 const passwordSchema = Joi.object({
@@ -67,8 +69,16 @@ export class AccountController {
         return;
       }
       user.password = await authService.hashPassword(value.newPassword);
+      // Revoke every session issued with the old password, then give this one a fresh token.
+      user.tokenVersion = (user.tokenVersion ?? 0) + 1;
       await user.save();
-      ok(res, { message: 'Password updated' });
+      const token = authService.generateToken({
+        userId: user.id,
+        isGuest: false,
+        memoryOptIn: user.memoryOptIn,
+        tokenVersion: user.tokenVersion,
+      });
+      ok(res, { message: 'Password updated. Other sessions have been signed out.', token });
     } catch (err) {
       logger.error('Password change failed', { error: err, userId });
       fail(res, 500, 'PASSWORD_CHANGE_FAILED', 'Failed to change password');
@@ -91,16 +101,22 @@ export class AccountController {
         return;
       }
 
-      const conversations = await Conversation.find({ userId: toUserQueryId(userId) }).select('_id').lean();
-      for (const conv of conversations) {
-        await deleteConversationCascade(conv._id.toString());
-      }
-      // Anything left over (for example documents without a conversation).
-      await DocumentModel.deleteMany({ userId: toUserQueryId(userId) });
-      await memoryService.deleteAllForUser(userId);
-      await User.deleteOne({ _id: userId });
+      // All or nothing: if any step fails, the account and every piece of its data stay intact.
+      const deletedConversations = await withTransaction(async (session) => {
+        const opts = session ? { session } : {};
+        const conversations = await Conversation.find({ userId: toUserQueryId(userId) }, '_id', opts).lean();
+        for (const conv of conversations) {
+          await deleteConversationCascade(conv._id.toString(), session);
+        }
+        // Anything left over (for example documents without a conversation).
+        await DocumentChunkModel.deleteMany({ userId: toUserQueryId(userId) }, opts);
+        await DocumentModel.deleteMany({ userId: toUserQueryId(userId) }, opts);
+        await memoryService.deleteAllForUser(userId, session);
+        await User.deleteOne({ _id: userId }, opts);
+        return conversations.length;
+      });
 
-      logger.info('Account deleted', { userId, conversations: conversations.length });
+      logger.info('Account deleted', { userId, conversations: deletedConversations });
       ok(res, { message: 'Account deleted' });
     } catch (err) {
       logger.error('Account deletion failed', { error: err, userId });
@@ -116,32 +132,52 @@ export class AccountController {
       return;
     }
     try {
+      // Four queries in total, however many conversations and sub-chats there are.
       const conversations = await Conversation.find({ userId: toUserQueryId(userId) }).sort({ createdAt: 1 }).lean();
-      const exported = [];
-      for (const conv of conversations) {
-        const messages = await Message.find({ conversationId: conv._id, role: { $in: ['user', 'assistant'] } })
+      const conversationIds = conversations.map((c) => c._id);
+      const [messages, subchats] = await Promise.all([
+        Message.find({ conversationId: { $in: conversationIds }, role: { $in: ['user', 'assistant'] } })
           .sort({ createdAt: 1 })
-          .lean();
-        const subchats = await Subchat.find({ conversationId: conv._id }).sort({ createdAt: 1 }).lean();
-        const subchatsWithMessages = [];
-        for (const sub of subchats) {
-          const subMessages = await SubchatMessage.find({ subchatId: sub._id }).sort({ createdAt: 1 }).lean();
-          subchatsWithMessages.push({
-            selectedText: sub.contextMessage,
-            status: sub.status,
-            summary: sub.summary,
-            contextSaved: sub.contextSaved,
-            messages: subMessages.map((m) => ({ role: m.role, content: m.content, createdAt: m.createdAt })),
-          });
+          .select('conversationId role content createdAt')
+          .lean(),
+        Subchat.find({ conversationId: { $in: conversationIds } }).sort({ createdAt: 1 }).lean(),
+      ]);
+      const subMessages = await SubchatMessage.find({
+        subchatId: { $in: subchats.map((s) => s._id) },
+        role: { $in: ['user', 'assistant'] },
+      })
+        .sort({ createdAt: 1 })
+        .select('subchatId role content createdAt')
+        .lean();
+
+      const group = <T, K>(items: T[], key: (item: T) => K) => {
+        const map = new Map<string, T[]>();
+        for (const item of items) {
+          const k = String(key(item));
+          const list = map.get(k);
+          if (list) list.push(item);
+          else map.set(k, [item]);
         }
-        exported.push({
-          title: conv.title,
-          usePreviousKnowledge: conv.usePreviousKnowledge,
-          createdAt: conv.createdAt,
-          messages: messages.map((m) => ({ role: m.role, content: m.content, createdAt: m.createdAt })),
-          subchats: subchatsWithMessages,
-        });
-      }
+        return map;
+      };
+      const messagesByConversation = group(messages, (m) => m.conversationId);
+      const subchatsByConversation = group(subchats, (s) => s.conversationId);
+      const messagesBySubchat = group(subMessages, (m) => m.subchatId);
+      const plain = (m: { role: string; content: string; createdAt: Date }) => ({ role: m.role, content: m.content, createdAt: m.createdAt });
+
+      const exported = conversations.map((conv) => ({
+        title: conv.title,
+        usePreviousKnowledge: conv.usePreviousKnowledge,
+        createdAt: conv.createdAt,
+        messages: (messagesByConversation.get(String(conv._id)) ?? []).map(plain),
+        subchats: (subchatsByConversation.get(String(conv._id)) ?? []).map((sub) => ({
+          selectedText: sub.contextMessage,
+          status: sub.status,
+          summary: sub.summary,
+          contextSaved: sub.contextSaved,
+          messages: (messagesBySubchat.get(String(sub._id)) ?? []).map(plain),
+        })),
+      }));
       ok(res, { exportedAt: new Date().toISOString(), conversations: exported });
     } catch (err) {
       logger.error('Data export failed', { error: err, userId });

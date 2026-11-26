@@ -1,5 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import { authService, AuthTokenPayload } from '../services/auth.service';
+import { User } from '../models/User';
+import { isGuestId } from '../utils/ids';
 import { UserContext } from '../types';
 import { logger } from '../utils/logger';
 import { config } from '../config/environment';
@@ -33,56 +35,59 @@ function extractToken(req: Request): string | null {
   return null;
 }
 
-/**
- * Middleware to authenticate requests and set user context
- * Supports both authenticated users and guest mode
- */
-export function authenticate(req: Request, res: Response, next: NextFunction): void {
-  try {
-    const token = extractToken(req);
+function rejectToken(res: Response, code: string, message: string): void {
+  res.status(401).json({
+    success: false,
+    error: { code, message, timestamp: new Date().toISOString() },
+  });
+}
 
-    if (!token) {
-      res.status(401).json({
+/**
+ * Middleware to authenticate requests and set user context.
+ * Supports both registered users and guests. For registered users the token's tokenVersion
+ * must match the user's current one, so tokens can be revoked (for example on password change)
+ * and tokens of deleted accounts stop working at once.
+ */
+export async function authenticate(req: Request, res: Response, next: NextFunction): Promise<void> {
+  const token = extractToken(req);
+  if (!token) {
+    rejectToken(res, 'MISSING_TOKEN', 'Authentication token is required');
+    return;
+  }
+
+  let payload: AuthTokenPayload;
+  try {
+    payload = authService.verifyToken(token);
+  } catch (error) {
+    logger.debug('Authentication failed', { error: error instanceof Error ? error.message : 'Unknown error', path: req.path });
+    rejectToken(res, 'INVALID_TOKEN', 'Invalid or expired authentication token');
+    return;
+  }
+
+  if (!payload.isGuest && !isGuestId(payload.userId)) {
+    try {
+      const user = await User.findById(payload.userId).select('tokenVersion').lean();
+      if (!user) {
+        rejectToken(res, 'USER_NOT_FOUND', 'This account no longer exists');
+        return;
+      }
+      if ((user.tokenVersion ?? 0) !== (payload.tokenVersion ?? 0)) {
+        rejectToken(res, 'TOKEN_REVOKED', 'This session has ended. Please sign in again.');
+        return;
+      }
+    } catch (error) {
+      logger.error('Token check failed', { error, path: req.path });
+      res.status(503).json({
         success: false,
-        error: {
-          code: 'MISSING_TOKEN',
-          message: 'Authentication token is required',
-          timestamp: new Date().toISOString(),
-        },
+        error: { code: 'AUTH_UNAVAILABLE', message: 'Could not verify the session', timestamp: new Date().toISOString() },
       });
       return;
     }
-
-    // Verify token
-    const payload: AuthTokenPayload = authService.verifyToken(token);
-    
-    // Extract user context
-    const userContext = authService.extractUserContext(payload);
-    
-    // Attach to request
-    req.user = userContext;
-    req.token = token;
-
-    logger.debug('Request authenticated', {
-      userId: userContext.userId,
-      isGuest: userContext.isGuest,
-      path: req.path,
-    });
-
-    next();
-  } catch (error) {
-    const errorMessage = error instanceof Error ? error.message : 'Unknown error';
-    logger.debug('Authentication failed', { error: errorMessage, path: req.path });
-    
-    res.status(401).json({
-      success: false,
-      error: {
-        code: 'INVALID_TOKEN',
-        message: 'Invalid or expired authentication token',
-        timestamp: new Date().toISOString(),
-      },
-    });
   }
+
+  req.user = authService.extractUserContext(payload);
+  req.token = token;
+  next();
 }
 
 /**

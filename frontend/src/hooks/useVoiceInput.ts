@@ -8,6 +8,14 @@ interface UseVoiceInputProps {
 }
 
 const TARGET_SAMPLE_RATE = 16000;
+/** Recordings quieter than this (root-mean-square, 0..1) are treated as silence and not sent. */
+const SILENCE_RMS = 0.01;
+
+function rms(samples: Float32Array): number {
+  let sum = 0;
+  for (let i = 0; i < samples.length; i++) sum += samples[i] * samples[i];
+  return samples.length ? Math.sqrt(sum / samples.length) : 0;
+}
 const MAX_RECORDING_MS = 4 * 60 * 1000;
 
 /** Encode mono float samples as a 16-bit PCM WAV file. */
@@ -39,8 +47,11 @@ function encodeWav(samples: Float32Array, sampleRate: number): Blob {
   return new Blob([buffer], { type: 'audio/wav' });
 }
 
-/** Decode a recording and resample it to 16 kHz mono WAV, a format Gemini accepts everywhere. */
-async function toWav(recording: Blob): Promise<Blob> {
+/**
+ * Decode a recording and resample it to 16 kHz mono WAV, a format Gemini accepts everywhere.
+ * Returns null when the recording is silent.
+ */
+async function toWav(recording: Blob): Promise<Blob | null> {
   const arrayBuffer = await recording.arrayBuffer();
   const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
   const context = new AudioCtx();
@@ -53,7 +64,9 @@ async function toWav(recording: Blob): Promise<Blob> {
     source.connect(offline.destination);
     source.start();
     const rendered = await offline.startRendering();
-    return encodeWav(rendered.getChannelData(0), TARGET_SAMPLE_RATE);
+    const samples = rendered.getChannelData(0);
+    if (rms(samples) < SILENCE_RMS) return null;
+    return encodeWav(samples, TARGET_SAMPLE_RATE);
   } finally {
     await context.close();
   }
@@ -112,7 +125,8 @@ export function useVoiceInput({ onTranscript, onError }: UseVoiceInputProps) {
 
         setIsTranscribing(true);
         try {
-          const text = await voiceApi.transcribe(await toWav(recording));
+          const wav = await toWav(recording);
+          const text = wav ? await voiceApi.transcribe(wav) : '';
           if (text) onTranscript(text);
           else onError?.('No speech was detected. Please try again.');
         } catch (error) {

@@ -6,8 +6,24 @@ export interface IDocument extends Document {
   userId: mongoose.Types.ObjectId | string;
   filename: string;
   fileType: string;
+  /** processing: still being read and indexed; ready: usable; failed: see `error`. Legacy documents have no status (ready). */
+  status?: 'processing' | 'ready' | 'failed';
+  /** Why processing failed, safe to show the user. */
+  error?: string;
+  /** Where the uploaded file waits while it is processed (cleared when done). */
+  sourcePath?: string;
+  /** The full extracted text. For PDFs each page starts with a "--- Page N ---" line. */
   extractedText: string;
-  chunks: Array<{
+  /** Length of extractedText, so the status endpoint does not have to load the text. */
+  textLength?: number;
+  /** A short overview written for long documents (see FULL_TEXT_MAX_CHARS in context.service). */
+  overview?: string;
+  /** Number of pages (PDFs only). */
+  pageCount?: number;
+  /** How many of the document's chunks have an embedding (the rest are found by keywords only). */
+  embeddedChunks?: number;
+  /** Legacy: documents uploaded before chunks moved to the DocumentChunk collection. */
+  chunks?: Array<{
     id: string;
     chunkIndex: number;
     content: string;
@@ -47,12 +63,39 @@ const documentSchema = new Schema<IDocument>({
     enum: ['.pdf', '.jpg', '.jpeg', '.png', '.gif', '.bmp'],
   },
   
+  status: {
+    type: String,
+    enum: ['processing', 'ready', 'failed'],
+  },
+  error: {
+    type: String,
+  },
+  sourcePath: {
+    type: String,
+    select: false,
+  },
   extractedText: {
     type: String,
-    required: true,
+    default: '',
+  },
+  textLength: {
+    type: Number,
+    min: 0,
+  },
+  overview: {
+    type: String,
   },
   
-  chunks: [{
+  pageCount: {
+    type: Number,
+    min: 0,
+  },
+  embeddedChunks: {
+    type: Number,
+    min: 0,
+  },
+  chunks: {
+    type: [{
     id: {
       type: String,
       required: true,
@@ -68,11 +111,13 @@ const documentSchema = new Schema<IDocument>({
     pageNumber: {
       type: Number,
     },
-  }],
+    }],
+    default: undefined,
+  },
   
   totalChunks: {
     type: Number,
-    required: true,
+    default: 0,
     min: 0,
   },
 }, {

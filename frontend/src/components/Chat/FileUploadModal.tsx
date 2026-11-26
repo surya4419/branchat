@@ -2,6 +2,11 @@ import { useState, useCallback } from 'react';
 import { useDropzone, FileRejection } from 'react-dropzone';
 import { X, Upload, File, CheckCircle, AlertCircle, Loader } from 'lucide-react';
 import { documentApi } from '../../lib/api';
+import { showToast } from '../Toast';
+
+const POLL_MS = 1500;
+const POLL_TIMEOUT_MS = 15 * 60 * 1000;
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 interface FileUploadModalProps {
   isOpen: boolean;
@@ -13,7 +18,8 @@ interface FileUploadModalProps {
 interface UploadedFile {
   key: string;
   file: File;
-  status: 'uploading' | 'success' | 'error';
+  /** uploading: bytes are being sent; processing: the server is reading the file. */
+  status: 'uploading' | 'processing' | 'success' | 'error';
   progress: number;
   error?: string;
 }
@@ -31,8 +37,31 @@ export function FileUploadModal({ isOpen, onClose, onUploadComplete, conversatio
         const doc = await documentApi.upload(conversationId, entry.file, (progress) =>
           update(entry.key, { progress })
         );
-        update(entry.key, { status: 'success', progress: 100 });
+        // The server accepted the file (202) and reads it in the background. The chat can be
+        // used meanwhile; the model is told the file is still being processed.
         onUploadComplete(doc.id, entry.file.name);
+        let current = doc;
+        update(entry.key, { status: current.status === 'ready' ? 'success' : 'processing', progress: 100 });
+        const deadline = Date.now() + POLL_TIMEOUT_MS;
+        let pollErrors = 0;
+        while (current.status === 'processing' && Date.now() < deadline) {
+          await sleep(POLL_MS);
+          try {
+            current = await documentApi.get(doc.id);
+            pollErrors = 0;
+          } catch (error) {
+            if (++pollErrors >= 5) throw error;
+          }
+        }
+        if (current.status === 'ready') {
+          update(entry.key, { status: 'success' });
+        } else if (current.status === 'failed') {
+          const message = current.error || 'The file could not be processed.';
+          update(entry.key, { status: 'error', error: message });
+          showToast(`${entry.file.name}: ${message}`, 'error');
+        } else {
+          update(entry.key, { status: 'error', error: 'Still processing. Check the documents panel later.' });
+        }
       } catch (error) {
         update(entry.key, {
           status: 'error',
@@ -131,7 +160,8 @@ export function FileUploadModal({ isOpen, onClose, onUploadComplete, conversatio
                     <p className="text-sm font-medium text-gray-900 dark:text-gray-100 truncate">{entry.file.name}</p>
                     <p className="text-xs text-gray-500 dark:text-gray-400">
                       {(entry.file.size / 1024 / 1024).toFixed(2)} MB
-                      {entry.status === 'uploading' && entry.progress >= 100 && ' - extracting text...'}
+                      {entry.status === 'uploading' && entry.progress >= 100 && ' - sending...'}
+                      {entry.status === 'processing' && ' - reading the file (you can close this and keep chatting)'}
                     </p>
 
                     {entry.status === 'uploading' && (
@@ -149,7 +179,9 @@ export function FileUploadModal({ isOpen, onClose, onUploadComplete, conversatio
                   </div>
 
                   <div className="flex-shrink-0">
-                    {entry.status === 'uploading' && <Loader className="text-blue-500 animate-spin" size={20} />}
+                    {(entry.status === 'uploading' || entry.status === 'processing') && (
+                      <Loader className="text-blue-500 animate-spin" size={20} />
+                    )}
                     {entry.status === 'success' && <CheckCircle className="text-green-500" size={20} />}
                     {entry.status === 'error' && <AlertCircle className="text-red-500" size={20} />}
                   </div>
@@ -162,14 +194,14 @@ export function FileUploadModal({ isOpen, onClose, onUploadComplete, conversatio
         {files.length > 0 && (
           <div className="p-6 border-t border-gray-200 dark:border-gray-700 flex justify-between items-center">
             <p className="text-sm text-gray-600 dark:text-gray-400">
-              {files.filter((f) => f.status === 'success').length} of {files.length} uploaded
+              {files.filter((f) => f.status === 'success').length} of {files.length} ready
             </p>
             <button
               onClick={handleClose}
               disabled={isUploading}
               className="px-4 py-2 bg-blue-500 text-white rounded-lg hover:bg-blue-600 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
             >
-              {isUploading ? 'Processing...' : 'Done'}
+              {isUploading ? 'Uploading...' : 'Done'}
             </button>
           </div>
         )}

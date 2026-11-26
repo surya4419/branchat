@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback } from 'react';
-import { File, Trash2, RefreshCw, FileText, X } from 'lucide-react';
+import { File, Trash2, RefreshCw, FileText, X, Loader, AlertCircle } from 'lucide-react';
 import { documentApi } from '../../lib/api';
 import { showToast } from '../Toast';
 import type { DocumentInfo } from '../../types';
@@ -33,6 +33,19 @@ export function DocumentPanel({ isOpen, conversationId, onClose }: DocumentPanel
   useEffect(() => {
     if (isOpen) void load();
   }, [isOpen, load]);
+
+  // While a file is still being read in the background, refresh its status every few seconds.
+  const anyProcessing = documents.some((d) => d.status === 'processing');
+  useEffect(() => {
+    if (!isOpen || !anyProcessing) return;
+    const timer = window.setInterval(() => {
+      documentApi
+        .list(conversationId)
+        .then(setDocuments)
+        .catch(() => undefined);
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [isOpen, anyProcessing, conversationId]);
 
   const handleDelete = async (doc: DocumentInfo) => {
     if (!window.confirm(`Delete "${doc.filename}"?`)) return;
@@ -101,9 +114,19 @@ export function DocumentPanel({ isOpen, conversationId, onClose }: DocumentPanel
                     <File className="text-gray-400 flex-shrink-0 mt-0.5" size={18} />
                     <div className="flex-1 min-w-0">
                       <p className="text-sm font-medium text-gray-900 dark:text-gray-100 truncate">{doc.filename}</p>
-                      <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">
-                        {doc.fileType.replace('.', '').toUpperCase()} · {doc.totalChunks} chunks · {formatSize(doc.textLength)}
-                      </p>
+                      {doc.status === 'processing' ? (
+                        <p className="mt-1 text-xs text-blue-500 flex items-center gap-1">
+                          <Loader size={12} className="animate-spin" /> Reading the file...
+                        </p>
+                      ) : doc.status === 'failed' ? (
+                        <p className="mt-1 text-xs text-red-500 flex items-center gap-1">
+                          <AlertCircle size={12} /> {doc.error || 'The file could not be processed.'}
+                        </p>
+                      ) : (
+                        <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                          {doc.fileType.replace('.', '').toUpperCase()}{doc.pageCount ? ` · ${doc.pageCount} ${doc.pageCount === 1 ? 'page' : 'pages'}` : ''} · {doc.totalChunks} chunks · {formatSize(doc.textLength)}{doc.hasOverview ? ' · overview' : ''}
+                        </p>
+                      )}
                       <p className="text-xs text-gray-400 dark:text-gray-500 mt-1">
                         {new Date(doc.processedAt).toLocaleString()}
                       </p>

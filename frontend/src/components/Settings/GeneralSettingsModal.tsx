@@ -78,7 +78,7 @@ export function GeneralSettingsModal({ isOpen, onClose }: GeneralSettingsModalPr
           <p className="text-xs text-gray-500 dark:text-gray-400">
             {isGuest
               ? 'Sign in to let BranChat remember merged sub-chats across conversations.'
-              : 'Remember summaries of sub-chats you merge with context, for use in chats that use previous knowledge.'}
+              : 'Keep summaries of your chats and merged sub-chats, for use in chats that use previous knowledge.'}
           </p>
         </div>
         <Toggle on={!!user?.memoryOptIn && !isGuest} onClick={toggleMemory} disabled={busy || isGuest} label="Long-term memory" />

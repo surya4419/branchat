@@ -6,8 +6,10 @@ import { fail, ok } from '../utils/http';
 
 function toDto(memory: Awaited<ReturnType<typeof memoryService.searchMemories>>[number]) {
   return {
-    id: memory.subchatId,
+    id: memory.id,
+    kind: memory.kind,
     conversationId: memory.conversationId,
+    conversationTitle: memory.conversationTitle,
     title: memory.title,
     summary: memory.summary,
     keywords: memory.keywords,
@@ -68,7 +70,7 @@ export class MemoryController {
     }
   }
 
-  /** DELETE /api/memory/:id (id is the sub-chat the memory came from) */
+  /** DELETE /api/memory/:id */
   async deleteMemory(req: Request, res: Response): Promise<void> {
     try {
       const scope = await resolveScope(req);
@@ -95,8 +97,7 @@ export class MemoryController {
       const userStats = !scope.isGuest ? await memoryService.getUserMemoryStats(scope.userId) : null;
       ok(res, {
         service: {
-          available: memoryService.isAvailable(),
-          elasticsearch: memoryService.isElasticAvailable(),
+          available: true,
           userHasAccess: !scope.isGuest && scope.memoryOptIn,
           isGuest: scope.isGuest,
           memoryOptIn: scope.memoryOptIn,

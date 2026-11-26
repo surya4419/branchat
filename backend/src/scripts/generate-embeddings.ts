@@ -2,16 +2,18 @@
  * Migration script to generate embeddings for existing messages
  * Run this once after deploying the embedding feature
  * 
- * Usage: npx ts-node src/scripts/generate-embeddings.ts
+ * Usage: npm run embeddings:backfill            (only messages without an embedding)
+ *        npm run embeddings:backfill -- --force  (re-embed everything, including memories)
  */
 
 import mongoose from 'mongoose';
 import { config } from '../config/environment';
 import { Conversation } from '../models/Conversation';
 import { contextService } from '../services/context.service';
+import { memoryService } from '../services/memory.service';
 import { logger } from '../utils/logger';
 
-async function generateEmbeddingsForAllConversations() {
+async function generateEmbeddingsForAllConversations(force = process.argv.includes('--force')) {
   try {
     // Connect to MongoDB
     await mongoose.connect(config.database.uri);
@@ -31,7 +33,7 @@ async function generateEmbeddingsForAllConversations() {
           title: conversation.title,
         });
 
-        await contextService.batchGenerateEmbeddings(conversation._id.toString());
+        await contextService.batchGenerateEmbeddings(conversation._id.toString(), force);
         processed++;
 
         logger.info(`✅ Completed conversation ${processed}/${conversations.length}`);
@@ -45,6 +47,12 @@ async function generateEmbeddingsForAllConversations() {
           error,
         });
       }
+    }
+
+    if (force) {
+      logger.info('Re-embedding memories');
+      const memories = await memoryService.reembedAll();
+      logger.info(`Re-embedded ${memories} memories`);
     }
 
     logger.info('Migration complete!', {
