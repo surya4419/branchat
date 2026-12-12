@@ -105,7 +105,7 @@ export class MergeController {
         subchat.contextSaved = true;
         subchat.includeInMemory = true;
 
-        if (!scope.isGuest && scope.memoryOptIn) {
+        if (scope.memoryOptIn) {
           try {
             await memoryService.storeSubchatMemory({
               subchatId: subchat.id,

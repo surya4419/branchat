@@ -3,6 +3,8 @@ export interface User {
   email?: string;
   name?: string;
   isGuest?: boolean;
+  /** The shared demo account: anyone can use it, and account settings are read-only. */
+  isDemo?: boolean;
   memoryOptIn?: boolean;
 }
 

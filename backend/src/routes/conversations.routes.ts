@@ -3,7 +3,7 @@ import { body, param, query } from 'express-validator';
 import { conversationsController } from '../controllers/conversations.controller';
 import { authenticate, validateGuestMode, applyUserBasedRateLimit } from '../middleware/auth.middleware';
 import { validationMiddleware } from '../middleware/validation.middleware';
-import { llmLimiter } from '../middleware/rateLimiter';
+import { llmLimiter, restrictedMessageLimiter } from '../middleware/rateLimiter';
 
 const router = Router();
 
@@ -51,6 +51,7 @@ router.get(
 router.post(
   '/:id/messages',
   llmLimiter,
+  restrictedMessageLimiter,
   [
     param('id').isMongoId().withMessage('Invalid conversation ID'),
     body('content').isString().trim().isLength({ min: 1, max: 50000 }),

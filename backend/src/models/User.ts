@@ -6,6 +6,8 @@ export interface IUser extends Document {
   password?: string;
   name?: string;
   isGuest: boolean;
+  /** The shared demo account: anyone can use it, so account settings are read-only. */
+  isDemo: boolean;
   memoryOptIn: boolean;
   /** Incremented to revoke every token issued before (for example on password change). */
   tokenVersion: number;
@@ -59,6 +61,10 @@ const userSchema = new Schema<IUser>({
     required: true,
   },
   
+  isDemo: {
+    type: Boolean,
+    default: false,
+  },
   memoryOptIn: {
     type: Boolean,
     default: false,

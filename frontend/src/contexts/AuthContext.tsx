@@ -5,9 +5,12 @@ import type { User } from '../types';
 interface AuthContextType {
   user: User | null;
   loading: boolean;
-  signUp: (email: string, password: string, name?: string) => Promise<{ error: { message: string } | null }>;
+  /** Sign up. A guest's chats and memories move to the new account (`movedConversations`). */
+  signUp: (email: string, password: string, name?: string) => Promise<{ error: { message: string } | null; movedConversations?: number }>;
   signIn: (email: string, password: string) => Promise<{ error: { message: string } | null }>;
   signOut: () => Promise<void>;
+  /** Sign in to the shared demo account. */
+  startDemo: () => Promise<{ error: { message: string } | null }>;
   /** Re-read the current user from the server (after profile or memory setting changes). */
   refreshUser: () => Promise<void>;
 }
@@ -87,10 +90,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const signUp: AuthContextType['signUp'] = async (email, password, name) => {
     try {
-      const { token, user: created } = await authApi.register(email, password, name);
+      // The current guest token is sent with this request, so the guest's chats move to the account.
+      const { token, user: created, movedConversations } = await authApi.register(email, password, name);
       tokenStore.set(token);
       setUser(created);
-      return { error: null };
+      return { error: null, movedConversations };
     } catch (error) {
       return { error: { message: errorMessage(error, 'Registration failed') } };
     }
@@ -114,6 +118,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     await startGuestSession();
   };
 
+  const startDemo: AuthContextType['startDemo'] = async () => {
+    try {
+      const { token, user: demoUser } = await authApi.demo();
+      tokenStore.set(token);
+      setUser({ ...demoUser, isDemo: true });
+      return { error: null };
+    } catch (error) {
+      return { error: { message: errorMessage(error, 'The demo is not available right now') } };
+    }
+  };
+
   const refreshUser = async () => {
     try {
       setUser(await authApi.me());
@@ -123,7 +138,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   };
 
   return (
-    <AuthContext.Provider value={{ user, loading, signUp, signIn, signOut, refreshUser }}>
+    <AuthContext.Provider value={{ user, loading, signUp, signIn, signOut, startDemo, refreshUser }}>
       {children}
     </AuthContext.Provider>
   );

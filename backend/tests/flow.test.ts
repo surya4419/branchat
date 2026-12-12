@@ -489,17 +489,22 @@ describe('previous knowledge and long-term memory', () => {
     expect(systemPromptOf(lastCall())).toContain('LONG-TERM MEMORY');
   });
 
-  it('guests get no long-term memory but still get past-chat context when they opt in', async () => {
+  it('guests get long-term memory for their own session', async () => {
     const g = await guest(h.app);
     const first = await createConversation(g, false, 'Guest first');
     await sendMessage(g, first, 'Explain zebra crossing signals');
-    await new Promise((r) => setTimeout(r, 300));
-
+    // The guest's chat is summarised into memory like a registered user's.
+    const summaries = mongoose.connection.collection('summaries');
+    for (let i = 0; i < 100 && !(await summaries.findOne({ conversationId: new mongoose.Types.ObjectId(first) })); i++) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    const stored = await summaries.findOne({ conversationId: new mongoose.Types.ObjectId(first) });
+    expect(typeof stored!.userId).toBe('string');
     const second = await createConversation(g, true, 'Guest second');
     await sendMessage(g, second, 'Remind me about zebra crossing signals');
     const prompt = systemPromptOf(lastCall());
     expect(prompt).toContain('PREVIOUS KNOWLEDGE');
-    expect(prompt).not.toContain('LONG-TERM MEMORY');
+    expect(prompt).toContain('LONG-TERM MEMORY');
     expect(prompt).toContain('zebra crossing');
   });
 
@@ -523,9 +528,11 @@ describe('previous knowledge and long-term memory', () => {
     expect(bobList.body.data.memories.some((m: any) => aliceConversations.includes(m.conversationId))).toBe(false);
     expect(bobList.body.data.memories.some((m: any) => m.kind === 'subchat')).toBe(false);
 
+    // A guest has a memory list of its own, which never includes anyone else's memories.
     const guestSession = await guest(h.app);
     const guestRes = await request(h.app).get('/api/memory/list').set(guestSession.auth);
-    expect(guestRes.status).toBe(403);
+    expect(guestRes.status).toBe(200);
+    expect(guestRes.body.data.memories).toHaveLength(0);
 
     const wrongUser = await request(h.app).delete(`/api/memory/${memory.id}`).set(bob.auth);
     expect(wrongUser.status).toBe(404);

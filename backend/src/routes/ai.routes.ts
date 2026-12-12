@@ -2,7 +2,7 @@ import { Router, RequestHandler } from 'express';
 import multer from 'multer';
 import { aiController } from '../controllers/ai.controller';
 import { authenticate } from '../middleware/auth.middleware';
-import { llmLimiter } from '../middleware/rateLimiter';
+import { llmLimiter, restrictedMessageLimiter } from '../middleware/rateLimiter';
 import { fail } from '../utils/http';
 
 const router = Router();
@@ -23,6 +23,7 @@ router.use(llmLimiter);
 
 // Supports both registered users and guests
 router.use(authenticate);
+router.use(restrictedMessageLimiter);
 
 /** Run the upload middleware and turn its errors into the standard 400 response. */
 const receiveAudio: RequestHandler = (req, res, next) => {

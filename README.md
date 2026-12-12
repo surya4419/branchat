@@ -20,7 +20,7 @@ Every new chat begins with a choice:
 - **Use previous knowledge**: answers also draw on your other conversations. BranChat searches long-term memory (summaries of your past chats and of merged sub-chats, with their decisions and artifacts), the messages of all your past chats, a short digest of your latest chats and documents you uploaded earlier. Replies that used past knowledge are marked.
 - **Start fresh**: answers are based only on the current conversation.
 
-Other users' data is never used. Guests can use previous knowledge across their own session's chats but have no long-term memory.
+Other users' data is never used. Guests get the same previous knowledge, long-term memory included, across their own session's chats.
 
 ### Memory
 BranChat stores two kinds of long-term memory per registered user, both in MongoDB:
@@ -32,14 +32,16 @@ Each memory has a Gemini embedding. A chat that uses previous knowledge never se
 
 **Search** is hybrid. Every candidate is scored by meaning (cosine similarity of embeddings) and by keywords (how many query terms it contains), the two rankings are fused with Reciprocal Rank Fusion, and the top results are used. All of a user's memories and past messages are searched, with no recency cap, streamed in batches so memory use stays flat. Items without an embedding are still found by keywords. It is an exact scan, which is fast for one person's history; it is not an approximate index meant for millions of items.
 
-Guests and users who switch memory off in **Settings** get no memories. Review and delete memories from **Memory** in the user menu.
+Users who switch memory off in **Settings** get no memories. Guest memory lasts as long as the guest session. Review and delete memories from **Memory** in the user menu.
 
 ### Other features
 - **Streaming replies** in the main chat and in sub-chats.
 - **Documents**: upload PDFs and images (up to 10 MB). Uploads return at once and are read in the background (two files at a time); the chat shows "Reading the file..." until the file is ready, and the model is told a file is still being processed. Every page is read: the PDF text layer with pdf-parse (pdf.js); scanned PDFs with Gemini in ranges of 10 pages (split with pdf-lib, and a range is split in half again if Gemini's answer is cut off); images with Tesseract OCR, falling back to Gemini when Tesseract's confidence is below 60% or the result is mostly symbols. The text is split into chunks of about 1,000 characters that overlap by up to 200 characters and record their page numbers; each chunk gets a Gemini embedding (up to 100 per request). Documents longer than 30,000 characters also get a short overview written at upload. The first message in a chat sees the newest document in full if it is at most 30,000 characters; a longer document is represented by its overview plus the 8 best-matching excerpts. Later messages get the 5 best-matching excerpts, found with the same hybrid search as memory (meaning plus keywords), labelled with file name and page. Manage uploads from the document button in the chat header.
 - **Voice input**: record from the microphone and the words appear in the message box. Transcription uses Gemini's dedicated speech-to-text model (`gemini-3.5-transcribe`) in smart mode, which removes filler words and adds punctuation, with English (`en-US`) as the language hint. Recordings are not stored by Google. Silent recordings are never sent. Needs microphone permission.
 - **Accounts**: register and sign in with JWT auth, edit your display name, change your password (this signs out every other device), export your data as JSON, delete your account. Deleting an account or a conversation runs in a MongoDB transaction, so it either removes everything or nothing.
-- **Guest mode**: the app opens straight into a guest session, so you can chat without an account.
+- **Guest mode**: the app opens straight into a guest session with every feature, long-term memory included. Guest sessions last `GUEST_DATA_TTL_HOURS` (7 days by default); then the token expires and a cleanup job deletes the session's data. Signing up from a guest session moves its chats, sub-chats, documents and memories to the new account.
+- **Demo account**: "Try the demo account" on the sign-in screen opens one shared account with sample chats, a merged sub-chat, long-term memory and a "Start here" chat that recalls the others. Everyone shares it, so its password, profile, memory setting and deletion are locked, and it is reset to the samples on every server start. The samples' embeddings are cached in MongoDB, so only the first reset calls Gemini (one batch request).
+- **Limits for guests and the demo**: `GUEST_MESSAGES_PER_HOUR` (20) AI requests and `GUEST_UPLOADS_PER_HOUR` (3) uploads per hour, and `GUEST_SESSIONS_PER_HOUR` (10) new sessions per hour. They are counted per visitor (IP address), because the demo is one shared account and a new guest session is one click away. Registered users keep the normal limits.
 - Conversations: create, rename, delete (with all related data), search by title. Dark mode, Markdown rendering and a copy button on replies.
 
 ## Architecture
@@ -82,7 +84,7 @@ cp .env.example .env     # VITE_API_URL=http://localhost:3001
 npm run dev              # http://localhost:5173
 ```
 
-Open http://localhost:5173. You start as a guest; sign up to keep chats and enable long-term memory.
+Open http://localhost:5173. You start as a guest; sign up to keep your chats for good, or open the shared demo from the sign-in screen.
 
 ### Backend environment variables
 
@@ -102,6 +104,9 @@ Open http://localhost:5173. You start as a guest; sign up to keep chats and enab
 | `MAX_TOKENS` | no | `8192` | Max output tokens per reply |
 | `TEMPERATURE` | no | model default | Sampling temperature |
 | `ALLOW_GUEST` | no | `true` | Enable guest sessions |
+| `GUEST_DATA_TTL_HOURS` | no | `168` | How long a guest session and its data last |
+| `GUEST_MESSAGES_PER_HOUR` / `GUEST_UPLOADS_PER_HOUR` / `GUEST_SESSIONS_PER_HOUR` | no | `20` / `3` / `10` | Limits for guests and the demo account, per IP |
+| `DEMO_ENABLED` / `DEMO_EMAIL` | no | `true` / `demo@example.com` | The shared demo account |
 | `CORS_ORIGIN` | no | `http://localhost:5173` | Allowed frontend origin |
 | `RATE_LIMIT_WINDOW_MS` / `RATE_LIMIT_MAX_REQUESTS` | no | 15 min / 100 | Global API rate limit per IP |
 | `LLM_RATE_LIMIT_PER_MINUTE` | no | `30` | Limit on model-backed endpoints per IP |
@@ -116,11 +121,11 @@ Existing embeddings are not recomputed automatically, and vectors from different
 
 ## API overview
 
-All endpoints are under `/api` and need `Authorization: Bearer <token>` except register, login and guest.
+All endpoints are under `/api` and need `Authorization: Bearer <token>` except register, login, guest and demo. Register also accepts a guest token, whose data then moves to the new account.
 
 | Area | Endpoints |
 |---|---|
-| Auth | `POST /auth/register`, `/auth/login`, `/auth/guest`; `GET /auth/me`, `/auth/export`; `PUT /auth/profile`, `/auth/memory-settings`; `POST /auth/change-password`, `/auth/logout`; `DELETE /auth/account` |
+| Auth | `POST /auth/register`, `/auth/login`, `/auth/guest`, `/auth/demo`; `GET /auth/me`, `/auth/export`; `PUT /auth/profile`, `/auth/memory-settings`; `POST /auth/change-password`, `/auth/logout`; `DELETE /auth/account` |
 | Conversations | `GET/POST /conversations`; `GET/PATCH/DELETE /conversations/:id`; `POST /conversations/:id/messages` (`stream: true` for SSE) |
 | Sub-chats | `POST /subchats`; `GET /subchats?conversationId=`; `GET/DELETE /subchats/:id`; `POST /subchats/:id/messages`, `/merge` (`saveContext`), `/reopen` |
 | Memory | `GET /memory/list`, `/memory/status`; `POST /memory/retrieve`; `DELETE /memory/:id` |
@@ -167,6 +172,8 @@ Set `NODE_ENV=production`, a strong `JWT_SECRET`, and `CORS_ORIGIN` to your fron
 - Conversation titles come from the first message, not from the model.
 - Tokens are stored in `localStorage`. A password change revokes all of a user's tokens, but signing out only clears the token in that browser.
 - Account deletion runs in a single transaction. For an account with a very large history this can hit MongoDB's transaction size and time limits; it would then need to be done in batches.
+- The demo account is shared: visitors see each other's chats and uploads there until the next server restart, and its messages count towards your Gemini quota.
+- Limits for guests and the demo are counted per IP address and kept in memory: people behind one network share a limit, the counts reset when the server restarts, and behind a reverse proxy Express's `trust proxy` must be set so the real address is used.
 - Tesseract uses its English model. Non-English images usually get low confidence and are sent to Gemini, but a confident wrong reading would be kept.
 
 ## Contributing

@@ -344,8 +344,11 @@ export function BranChatMainView({
   const contextCount = subchats.filter((s) => s.status === 'resolved' && s.contextSaved).length;
   const parentMessage = activeSubchat ? messages.find((m) => m.id === activeSubchat.parentMessageId) ?? null : null;
 
-  const composerNotice =
-    isGuest && !conversationId ? 'You are chatting as a guest. Sign in to keep long-term memory across chats.' : undefined;
+  const composerNotice = user?.isDemo
+    ? 'This is the shared demo account: other visitors can see these chats, and it resets when the server restarts.'
+    : isGuest && !conversationId
+      ? 'You are chatting as a guest. Your chats and memory are temporary; sign up to keep them.'
+      : undefined;
 
   return (
     <div className="relative flex-1 flex flex-col h-full min-w-0 bg-white dark:bg-[#1a1a1a]">

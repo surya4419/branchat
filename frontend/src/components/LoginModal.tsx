@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { useAuth } from '../contexts/AuthContext';
+import { showToast } from './Toast';
 
 interface LoginModalProps {
   isOpen: boolean;
@@ -14,23 +15,39 @@ export function LoginModal({ isOpen, onClose, requireLogin = false }: LoginModal
   const [name, setName] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
-  const { signIn, signUp } = useAuth();
+  const { user, signIn, signUp, startDemo } = useAuth();
+  const isGuest = !user || user.isGuest;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
     setLoading(true);
 
-    const { error } = isSignUp
+    const result = isSignUp
       ? await signUp(email, password, name)
       : await signIn(email, password);
-
-    if (error) {
-      setError(error.message);
+    if (result.error) {
+      setError(result.error.message);
     } else {
+      const moved: number = (result as { movedConversations?: number }).movedConversations ?? 0;
+      if (moved > 0) showToast(`Your ${moved} guest ${moved === 1 ? 'chat was' : 'chats were'} saved to your account`, 'success');
+      resetForm();
       onClose();
     }
     setLoading(false);
+  };
+
+  const handleDemo = async () => {
+    setError('');
+    setLoading(true);
+    const { error } = await startDemo();
+    setLoading(false);
+    if (error) {
+      setError(error.message);
+      return;
+    }
+    resetForm();
+    onClose();
   };
 
   const resetForm = () => {
@@ -152,6 +169,22 @@ export function LoginModal({ isOpen, onClose, requireLogin = false }: LoginModal
             >
               {isSignUp ? 'Already have an account? Sign in' : "Don't have an account? Sign up"}
             </button>
+          </div>
+          {isSignUp && isGuest && (
+            <p className="text-xs text-center text-gray-500 dark:text-gray-400">Your guest chats and memory will be saved to the new account.</p>
+          )}
+          <div className="pt-4 border-t border-gray-200 dark:border-gray-700 text-center">
+            <button
+              type="button"
+              onClick={handleDemo}
+              disabled={loading}
+              className="w-full border border-gray-300 dark:border-gray-600 text-gray-800 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-[#40414f] font-medium py-2.5 rounded-md transition-colors disabled:opacity-50"
+            >
+              Try the demo account
+            </button>
+            <p className="mt-2 text-xs text-gray-500 dark:text-gray-400">
+              Sample chats with a merged sub-chat and long-term memory. Shared with other visitors.
+            </p>
           </div>
         </div>
       </div>

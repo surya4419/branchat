@@ -132,6 +132,8 @@ async function streamMessage<T>(
 export interface AuthResult {
   token: string;
   user: User;
+  /** Sign-up only: guest chats moved to the new account. */
+  movedConversations?: number;
 }
 
 export const authApi = {
@@ -145,6 +147,11 @@ export const authApi = {
   },
   async guest(): Promise<AuthResult> {
     const res = await request('/auth/guest', { method: 'POST' });
+    return res.data;
+  },
+  /** Sign in to the shared demo account (sample chats, reset when the server restarts). */
+  async demo(): Promise<AuthResult> {
+    const res = await request('/auth/demo', { method: 'POST' });
     return res.data;
   },
   async me(): Promise<User> {

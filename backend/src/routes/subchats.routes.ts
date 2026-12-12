@@ -4,7 +4,7 @@ import { subchatsController } from '../controllers/subchats.controller';
 import { mergeController } from '../controllers/merge.controller';
 import { authenticate, validateGuestMode, applyUserBasedRateLimit } from '../middleware/auth.middleware';
 import { validationMiddleware } from '../middleware/validation.middleware';
-import { llmLimiter } from '../middleware/rateLimiter';
+import { llmLimiter, restrictedMessageLimiter } from '../middleware/rateLimiter';
 
 const router = Router();
 
@@ -45,6 +45,7 @@ router.get(
 router.post(
   '/:id/messages',
   llmLimiter,
+  restrictedMessageLimiter,
   [
     param('id').isMongoId().withMessage('Invalid sub-chat ID'),
     body('content').isString().trim().isLength({ min: 1, max: 50000 }),
@@ -58,6 +59,7 @@ router.post(
 router.post(
   '/:id/merge',
   llmLimiter,
+  restrictedMessageLimiter,
   [param('id').isMongoId().withMessage('Invalid sub-chat ID'), body('saveContext').optional().isBoolean()],
   validationMiddleware,
   mergeController.mergeSubchat.bind(mergeController)

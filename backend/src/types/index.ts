@@ -53,6 +53,8 @@ export interface PaginatedResponse<T> {
 export interface UserContext {
   userId?: string;
   isGuest: boolean;
+  /** The shared demo account. */
+  isDemo?: boolean;
   memoryOptIn?: boolean;
 }
 

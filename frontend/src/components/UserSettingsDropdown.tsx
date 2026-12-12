@@ -61,13 +61,14 @@ export function UserSettingsDropdown({
   }, []);
 
   const isGuest = !user || user.isGuest;
+  const isDemo = !!user?.isDemo;
   const run = (action: () => void | Promise<void>) => async () => {
     setIsOpen(false);
     await action();
   };
 
   const displayName = user?.name || (isGuest ? 'Guest' : 'User');
-  const subtitle = isGuest ? 'Guest session' : user?.email || '';
+  const subtitle = isGuest ? 'Guest session' : isDemo ? 'Shared demo account' : user?.email || '';
 
   return (
     <div className="relative" ref={dropdownRef}>
@@ -93,14 +94,28 @@ export function UserSettingsDropdown({
             <div className="text-xs text-gray-500 dark:text-gray-400 truncate">{subtitle}</div>
             {isGuest && (
               <div className="text-xs text-orange-600 dark:text-orange-400 mt-1">
-                Sign in to keep your chats and build long-term memory
+                Guest chats and memory are temporary. Sign up to keep them.
+              </div>
+            )}
+            {isDemo && (
+              <div className="text-xs text-orange-600 dark:text-orange-400 mt-1">
+                Other visitors can see these chats. It resets when the server restarts.
               </div>
             )}
           </div>
 
           <div className="py-2">
-            {isGuest ? (
-              <MenuItem icon={<LogIn size={16} />} title="Sign in or sign up" subtitle="Keep your chats and memory" onClick={run(onSignIn)} />
+            {isGuest || isDemo ? (
+              <>
+                <MenuItem
+                  icon={<LogIn size={16} />}
+                  title="Sign in or sign up"
+                  subtitle={isDemo ? 'Get your own private account' : 'Keep your chats and memory'}
+                  onClick={run(onSignIn)}
+                />
+                <MenuItem icon={<Brain size={16} />} title="Memory" subtitle="What BranChat remembers" onClick={run(onOpenMemory)} />
+                <div className="border-t border-gray-200 dark:border-gray-700 my-2"></div>
+              </>
             ) : (
               <>
                 <MenuItem icon={<Edit3 size={16} />} title="Edit profile" subtitle="Display name" onClick={run(onOpenProfile)} />
@@ -120,7 +135,7 @@ export function UserSettingsDropdown({
 
             <div className="border-t border-gray-200 dark:border-gray-700 my-2"></div>
 
-            {!isGuest && (
+            {!isGuest && !isDemo && (
               <MenuItem
                 icon={<Trash2 size={16} />}
                 title="Delete account"
@@ -131,8 +146,8 @@ export function UserSettingsDropdown({
             )}
             <MenuItem
               icon={<LogOut size={16} />}
-              title={isGuest ? 'End session' : 'Sign out'}
-              subtitle={isGuest ? 'Start a new guest session' : 'Sign out of your account'}
+              title={isGuest ? 'End session' : isDemo ? 'Leave the demo' : 'Sign out'}
+              subtitle={isGuest ? 'Start a new guest session' : isDemo ? 'Continue as a guest' : 'Sign out of your account'}
               onClick={run(signOut)}
             />
           </div>

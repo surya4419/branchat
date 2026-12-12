@@ -26,6 +26,9 @@ export async function startHarness(llm: FakeLlm): Promise<Harness> {
   process.env.ALLOW_GUEST = 'true';
   process.env.RATE_LIMIT_MAX_REQUESTS = '100000';
   process.env.LLM_RATE_LIMIT_PER_MINUTE = '100000';
+  process.env.GUEST_MESSAGES_PER_HOUR = '100000';
+  process.env.GUEST_UPLOADS_PER_HOUR = '100000';
+  process.env.GUEST_SESSIONS_PER_HOUR = '100000';
   process.env.ADMIN_API_KEY = 'admin-test-key';
   process.env.LOG_LEVEL = 'error';
 

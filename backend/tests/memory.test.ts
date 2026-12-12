@@ -2,7 +2,7 @@ import request from 'supertest';
 import mongoose from 'mongoose';
 import { llm } from './fakeLlmSingleton';
 import { fakeEmbedding } from './fakeLlm';
-import { startHarness, register, guest, Harness, Session } from './harness';
+import { startHarness, register, Harness, Session } from './harness';
 
 jest.mock('../src/services/llm.service', () => ({
   // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -111,11 +111,7 @@ describe('main chats are stored as memories', () => {
     expect(update.text).toContain('Discussed');
   });
 
-  it('does not store memories for guests or users who turned memory off', async () => {
-    const g = await guest(h.app);
-    const gid = await createConversation(g, false);
-    for (const q of ['one about caching', 'two about eviction']) await send(g, gid, q);
-
+  it('does not store memories for users who turned memory off', async () => {
     const dave = await register(h.app, 'dave@example.com');
     await request(h.app).put('/api/auth/memory-settings').set(dave.auth).send({ memoryOptIn: false });
     const did = await createConversation(dave, false);

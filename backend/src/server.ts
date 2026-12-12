@@ -3,6 +3,8 @@ import { config } from './config/environment';
 import { logger } from './utils/logger';
 import { initializeDatabases, closeDatabases } from './config/database';
 import { documentService } from './services/document.service';
+import { demoService } from './services/demo.service';
+import { guestService } from './services/guest.service';
 
 // Initialize databases before starting server
 async function startServer() {
@@ -10,6 +12,10 @@ async function startServer() {
     await initializeDatabases();
     // Uploads interrupted by a restart are resumed (if their file is still there) or marked failed.
     await documentService.recoverInterrupted().catch((error) => logger.warn('Upload recovery failed', { error }));
+    // The shared demo account starts every run with its sample chats.
+    if (config.demo.enabled) await demoService.reset().catch((error) => logger.warn('Demo reset failed', { error: error instanceof Error ? error.message : error }));
+    // Expired guest sessions are deleted now and every few hours.
+    guestService.startCleanup();
     
     const server = app.listen(config.port, () => {
       logger.info(`Server running on port ${config.port}`, {

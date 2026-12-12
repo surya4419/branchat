@@ -18,6 +18,9 @@ export function GeneralSettingsModal({ isOpen, onClose }: GeneralSettingsModalPr
 
   if (!isOpen) return null;
   const isGuest = !user || user.isGuest;
+  const isDemo = !!user?.isDemo;
+  // Guests and the shared demo always keep memory; only your own account can switch it off.
+  const memoryLocked = isGuest || isDemo;
 
   const toggleMemory = async () => {
     setBusy(true);
@@ -77,11 +80,13 @@ export function GeneralSettingsModal({ isOpen, onClose }: GeneralSettingsModalPr
           <p className="text-sm font-medium text-gray-900 dark:text-gray-100">Long-term memory</p>
           <p className="text-xs text-gray-500 dark:text-gray-400">
             {isGuest
-              ? 'Sign in to let BranChat remember merged sub-chats across conversations.'
-              : 'Keep summaries of your chats and merged sub-chats, for use in chats that use previous knowledge.'}
+              ? 'On for this guest session. Guest memory is deleted with the session; sign up to keep it.'
+              : isDemo
+                ? 'Always on in the shared demo account.'
+                : 'Keep summaries of your chats and merged sub-chats, for use in chats that use previous knowledge.'}
           </p>
         </div>
-        <Toggle on={!!user?.memoryOptIn && !isGuest} onClick={toggleMemory} disabled={busy || isGuest} label="Long-term memory" />
+        <Toggle on={memoryLocked || !!user?.memoryOptIn} onClick={toggleMemory} disabled={busy || memoryLocked} label="Long-term memory" />
       </div>
 
       <div className="pt-2 border-t border-gray-200 dark:border-gray-700">

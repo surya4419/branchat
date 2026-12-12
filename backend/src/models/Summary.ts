@@ -9,7 +9,8 @@ export type MemoryKind = 'conversation' | 'subchat';
 
 export interface ISummary extends Document {
   _id: mongoose.Types.ObjectId;
-  userId: mongoose.Types.ObjectId;
+  /** A registered user's ObjectId, or a guest id string like "guest_..." */
+  userId: mongoose.Types.ObjectId | string;
   kind: MemoryKind;
   conversationId: mongoose.Types.ObjectId;
   subchatId?: mongoose.Types.ObjectId;
@@ -30,7 +31,7 @@ export interface ISummary extends Document {
 
 const summarySchema = new Schema<ISummary>(
   {
-    userId: { type: Schema.Types.ObjectId, ref: 'User', required: true, index: true },
+    userId: { type: Schema.Types.Mixed, required: true, index: true }, // ObjectId, or a guest id string
     kind: { type: String, enum: ['conversation', 'subchat'], required: true },
     conversationId: { type: Schema.Types.ObjectId, ref: 'Conversation', required: true, index: true },
     subchatId: { type: Schema.Types.ObjectId, ref: 'Subchat' },

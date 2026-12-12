@@ -22,9 +22,16 @@ const passwordSchema = Joi.object({
 });
 const deleteSchema = Joi.object({ password: Joi.string().required() });
 
+const DEMO_READ_ONLY = 'The demo account is shared, so its settings cannot be changed. Sign up for your own account.';
+
+/** The user id for account changes: registered users only, and never the shared demo account. */
 function registeredUserId(req: Request, res: Response): string | null {
   if (!req.user?.userId || req.user.isGuest) {
     fail(res, 403, 'GUEST_NOT_ALLOWED', 'This action requires a registered account');
+    return null;
+  }
+  if (req.user.isDemo) {
+    fail(res, 403, 'DEMO_READ_ONLY', DEMO_READ_ONLY);
     return null;
   }
   return req.user.userId;
@@ -64,6 +71,10 @@ export class AccountController {
     }
     try {
       const user = await User.findById(userId).select('+password');
+      if (user?.isDemo) {
+        fail(res, 403, 'DEMO_READ_ONLY', DEMO_READ_ONLY);
+        return;
+      }
       if (!user || !user.password || !(await authService.comparePassword(value.currentPassword, user.password))) {
         fail(res, 401, 'INVALID_CREDENTIALS', 'Current password is incorrect');
         return;
@@ -96,6 +107,10 @@ export class AccountController {
     }
     try {
       const user = await User.findById(userId).select('+password');
+      if (user?.isDemo) {
+        fail(res, 403, 'DEMO_READ_ONLY', DEMO_READ_ONLY);
+        return;
+      }
       if (!user || !user.password || !(await authService.comparePassword(value.password, user.password))) {
         fail(res, 401, 'INVALID_CREDENTIALS', 'Password is incorrect');
         return;

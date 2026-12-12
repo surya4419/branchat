@@ -3,6 +3,23 @@ import Joi from 'joi';
 import { authService } from '../services/auth.service';
 import { logger } from '../utils/logger';
 import { ApiResponse } from '../types';
+import { config } from '../config/environment';
+import { demoService } from '../services/demo.service';
+import { User } from '../models/User';
+import { fail, ok } from '../utils/http';
+import { isGuestId } from '../utils/ids';
+
+/** The guest id of a valid guest token sent with the request, if any (sign-up moves its data). */
+function guestIdFromRequest(req: Request): string | undefined {
+  const header = req.headers.authorization;
+  if (!header?.startsWith('Bearer ')) return undefined;
+  try {
+    const payload = authService.verifyToken(header.slice(7));
+    return payload.isGuest && isGuestId(payload.userId) ? payload.userId : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 // Validation schemas
 const registerSchema = Joi.object({
@@ -44,7 +61,7 @@ export class AuthController {
       const { email, password, name } = value;
 
       // Register user
-      const result = await authService.register({ email, password, name });
+      const result = await authService.register({ email, password, name }, guestIdFromRequest(req));
 
       logger.info('User registered successfully', { 
         userId: result.user.id,
@@ -56,9 +73,9 @@ export class AuthController {
         data: {
           user: result.user,
           token: result.token,
+          movedConversations: result.movedConversations,
         },
       } as ApiResponse);
-
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : 'Unknown error';
       logger.error('Registration failed', { error: errorMessage });
@@ -181,11 +198,10 @@ export class AuthController {
           user: {
             id: 'guest',
             isGuest: true,
-            memoryOptIn: false,
+            memoryOptIn: true,
           },
         },
       } as ApiResponse);
-
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : 'Unknown error';
       logger.error('Guest token creation failed', { error: errorMessage });
@@ -198,6 +214,37 @@ export class AuthController {
           timestamp: new Date().toISOString(),
         },
       } as ApiResponse);
+    }
+  }
+
+  /**
+   * Sign in to the shared demo account
+   * POST /api/auth/demo
+   */
+  async demo(_req: Request, res: Response): Promise<void> {
+    if (!config.demo.enabled) {
+      fail(res, 404, 'DEMO_DISABLED', 'The demo account is not enabled on this server');
+      return;
+    }
+    try {
+      const userId = await demoService.getDemoUserId();
+      const user = await User.findById(userId);
+      if (!user) throw new Error('Demo user missing after reset');
+      const token = authService.generateToken({
+        userId,
+        isGuest: false,
+        isDemo: true,
+        memoryOptIn: true,
+        tokenVersion: user.tokenVersion ?? 0,
+      });
+      logger.info('Demo session started');
+      ok(res, {
+        token,
+        user: { id: user.id, email: user.email, name: user.name, memoryOptIn: true, isDemo: true, createdAt: user.createdAt },
+      });
+    } catch (error) {
+      logger.error('Demo sign-in failed', { error: error instanceof Error ? error.message : error });
+      fail(res, 500, 'DEMO_FAILED', 'The demo account is not available right now');
     }
   }
 
@@ -226,7 +273,7 @@ export class AuthController {
             user: {
               id: 'guest',
               isGuest: true,
-              memoryOptIn: false,
+              memoryOptIn: true,
             },
           },
         } as ApiResponse);
@@ -292,10 +339,14 @@ export class AuthController {
           success: false,
           error: {
             code: 'GUEST_NOT_ALLOWED',
-            message: 'Guest users cannot modify memory settings',
+            message: 'Guest sessions always keep memory for the session. Sign up to choose.',
             timestamp: new Date().toISOString(),
           },
         } as ApiResponse);
+        return;
+      }
+      if (req.user.isDemo) {
+        fail(res, 403, 'DEMO_READ_ONLY', 'The demo account is shared, so its settings cannot be changed. Sign up for your own account.');
         return;
       }
 
@@ -407,7 +458,7 @@ export class AuthController {
           user: req.user.isGuest ? {
             id: 'guest',
             isGuest: true,
-            memoryOptIn: false,
+            memoryOptIn: true,
           } : {
             userId: req.user.userId,
             isGuest: req.user.isGuest,

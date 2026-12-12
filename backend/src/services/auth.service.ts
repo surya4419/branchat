@@ -1,14 +1,18 @@
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
+import crypto from 'crypto';
 import { config } from '../config/environment';
 import { User } from '../models/User';
 import { UserContext } from '../types';
 import { logger } from '../utils/logger';
+import { guestService } from './guest.service';
 
 export interface AuthTokenPayload {
   userId: string;
   isGuest: boolean;
   memoryOptIn?: boolean;
+  /** The shared demo account. */
+  isDemo?: boolean;
   /** Must match the user's current tokenVersion, otherwise the token has been revoked. */
   tokenVersion?: number;
 }
@@ -32,9 +36,9 @@ export class AuthService {
   /**
    * Generate JWT token for authenticated user
    */
-  generateToken(payload: AuthTokenPayload): string {
+  generateToken(payload: AuthTokenPayload, expiresIn: string = this.JWT_EXPIRES_IN): string {
     return jwt.sign(payload, this.JWT_SECRET, {
-      expiresIn: this.JWT_EXPIRES_IN as jwt.SignOptions['expiresIn'],
+      expiresIn: expiresIn as jwt.SignOptions['expiresIn'],
     });
   }
 
@@ -68,12 +72,16 @@ export class AuthService {
   /**
    * Register new user
    */
-  async register(data: RegisterData): Promise<{ user: any; token: string }> {
+  /**
+   * Register new user. With `guestId`, the guest's chats, documents and memories move to the new
+   * account, so nothing tried out as a guest is lost.
+   */
+  async register(data: RegisterData, guestId?: string): Promise<{ user: any; token: string; movedConversations: number }> {
     const { email, password, name } = data;
 
-    // Check if user already exists
+    // Check if user already exists (the demo account's email counts as taken)
     const existingUser = await User.findOne({ email });
-    if (existingUser) {
+    if (existingUser || email.toLowerCase() === config.demo.email.toLowerCase()) {
       throw new Error('User already exists with this email');
     }
 
@@ -107,9 +115,19 @@ export class AuthService {
       createdAt: user.createdAt,
     };
 
-    logger.info('User registered successfully', { userId: user._id });
+    let movedConversations = 0;
+    if (guestId) {
+      try {
+        movedConversations = await guestService.moveGuestData(guestId, user._id.toString());
+      } catch (error) {
+        // The account exists either way; the guest data simply stays with the guest session.
+        logger.warn('Could not move guest data to the new account', { userId: user._id, error });
+      }
+    }
 
-    return { user: userResponse, token };
+    logger.info('User registered successfully', { userId: user._id, movedConversations });
+
+    return { user: userResponse, token, movedConversations };
   }
 
   /**
@@ -169,14 +187,16 @@ export class AuthService {
       throw new Error('Guest mode is not enabled');
     }
 
-    // Create unique guest ID to ensure proper isolation
-    const guestId = `guest_${Date.now()}_${Math.random().toString(36).substring(2, 15)}`;
+    // A unique guest id. It starts with the creation time, which the cleanup job uses to find
+    // expired guest data (see guest.service). Random part from crypto, so it cannot be guessed.
+    const guestId = `guest_${Date.now()}_${crypto.randomBytes(9).toString('base64url')}`;
 
-    return this.generateToken({
-      userId: guestId,
-      isGuest: true,
-      memoryOptIn: false, // Guests cannot use memory
-    });
+    // Guests get long-term memory for the life of the session; the token expires when the
+    // guest's data is deleted, so nothing outlives the session.
+    return this.generateToken(
+      { userId: guestId, isGuest: true, memoryOptIn: true },
+      `${config.guest.dataTtlHours}h`
+    );
   }
 
   /**
@@ -193,6 +213,7 @@ export class AuthService {
     return {
       userId: payload.userId, // Use the actual userId (including unique guest IDs)
       isGuest: payload.isGuest,
+      isDemo: payload.isDemo === true,
       memoryOptIn: payload.memoryOptIn || false,
     };
   }
@@ -215,6 +236,7 @@ export class AuthService {
       email: user.email,
       name: user.name,
       memoryOptIn: user.memoryOptIn,
+      isDemo: user.isDemo === true,
       createdAt: user.createdAt,
       lastActiveAt: user.lastActiveAt,
     };

@@ -7,6 +7,7 @@ import { logger } from '../utils/logger';
 import { config } from '../config/environment';
 import { HybridRanker } from '../utils/ranking';
 import { truncate, tokenize } from '../utils/text';
+import { isGuestId, toUserQueryId } from '../utils/ids';
 
 export interface MemoryEntry {
   /** Set for sub-chat memories. */
@@ -73,6 +74,8 @@ type Scope = { userId: string; isGuest: boolean; memoryOptIn: boolean };
 
 const isObjectId = (id: string) => mongoose.Types.ObjectId.isValid(id);
 const toObjectId = (id: string) => new mongoose.Types.ObjectId(id);
+/** A registered user's id or a guest id: both can own memories. */
+const isOwnerId = (id: string) => isGuestId(id) || isObjectId(id);
 
 const toResult = (doc: ISummary | (Record<string, any> & { _id: mongoose.Types.ObjectId }), score: number): MemorySearchResult => ({
   id: doc._id.toString(),
@@ -110,7 +113,8 @@ export class MemoryService {
     }
   }
 
-  private embeddingText(entry: { title: string; summary: string; keywords: string[]; artifacts: string[] }): string {
+  /** The text a memory's embedding is made from. */
+  embeddingText(entry: { title: string; summary: string; keywords: string[]; artifacts: string[] }): string {
     return `${entry.title}\n${entry.summary}\n${entry.keywords.join(' ')}\n${entry.artifacts.join(' ')}`;
   }
 
@@ -118,14 +122,14 @@ export class MemoryService {
 
   /** Store (or update) the memory for a sub-chat merged with context. */
   async storeSubchatMemory(entry: MemoryEntry): Promise<void> {
-    if (!isObjectId(entry.userId)) return; // guests have no persistent identity
+    if (!isOwnerId(entry.userId)) return;
 
     const embedding = await this.embed(this.embeddingText(entry));
     await Summary.findOneAndUpdate(
       { kind: 'subchat', subchatId: entry.subchatId },
       {
         $set: {
-          userId: entry.userId,
+          userId: toUserQueryId(entry.userId),
           kind: 'subchat',
           conversationId: entry.conversationId,
           title: entry.title.slice(0, 200),
@@ -152,7 +156,7 @@ export class MemoryService {
     scope: Scope,
     trigger: SummaryTrigger = 'message'
   ): Promise<'created' | 'updated' | 'skipped'> {
-    if (scope.isGuest || !scope.memoryOptIn || !isObjectId(scope.userId) || !isObjectId(conversationId)) return 'skipped';
+    if (!scope.memoryOptIn || !isOwnerId(scope.userId) || !isObjectId(conversationId)) return 'skipped';
 
     if (this.summarising.has(conversationId)) {
       // A new message is picked up by the next reply anyway. Sub-chat changes must not be lost.
@@ -269,7 +273,7 @@ export class MemoryService {
       { kind: 'conversation', conversationId: conversationObjectId },
       {
         $set: {
-          userId: toObjectId(scope.userId),
+          userId: toUserQueryId(scope.userId),
           kind: 'conversation',
           conversationId: conversationObjectId,
           title: entry.title.slice(0, 200),
@@ -312,7 +316,7 @@ export class MemoryService {
       useEmbeddings = true,
     } = options;
 
-    if (!isObjectId(userId) || !query.trim()) return [];
+    if (!isOwnerId(userId) || !query.trim()) return [];
 
     try {
       let queryEmbedding: number[] | undefined = options.queryEmbedding ?? undefined;
@@ -324,7 +328,7 @@ export class MemoryService {
         }
       }
 
-      const filter: Record<string, unknown> = { userId: toObjectId(userId) };
+      const filter: Record<string, unknown> = { userId: toUserQueryId(userId) };
       if (excludeConversationId && isObjectId(excludeConversationId)) {
         filter.conversationId = { $ne: toObjectId(excludeConversationId) };
       }
@@ -350,8 +354,8 @@ export class MemoryService {
 
   /** Paginated list of a user's memories (newest first). */
   async listMemories(userId: string, page = 1, limit = 20): Promise<{ items: MemorySearchResult[]; total: number }> {
-    if (!isObjectId(userId)) return { items: [], total: 0 };
-    const filter = { userId: toObjectId(userId) };
+    if (!isOwnerId(userId)) return { items: [], total: 0 };
+    const filter = { userId: toUserQueryId(userId) };
     const [docs, total] = await Promise.all([
       Summary.find(filter)
         .sort({ createdAt: -1 })
@@ -365,22 +369,22 @@ export class MemoryService {
 
   /** Delete a memory by its id. Returns false when the user has no such memory. */
   async deleteMemory(userId: string, memoryId: string): Promise<boolean> {
-    if (!isObjectId(userId) || !isObjectId(memoryId)) return false;
-    const result = await Summary.deleteOne({ _id: toObjectId(memoryId), userId: toObjectId(userId) });
+    if (!isOwnerId(userId) || !isObjectId(memoryId)) return false;
+    const result = await Summary.deleteOne({ _id: toObjectId(memoryId), userId: toUserQueryId(userId) });
     return result.deletedCount > 0;
   }
 
   /** Delete the memory created from a sub-chat, if any. */
   async deleteSubchatMemory(userId: string, subchatId: string): Promise<boolean> {
-    if (!isObjectId(userId) || !isObjectId(subchatId)) return false;
-    const result = await Summary.deleteOne({ kind: 'subchat', subchatId: toObjectId(subchatId), userId: toObjectId(userId) });
+    if (!isOwnerId(userId) || !isObjectId(subchatId)) return false;
+    const result = await Summary.deleteOne({ kind: 'subchat', subchatId: toObjectId(subchatId), userId: toUserQueryId(userId) });
     return result.deletedCount > 0;
   }
 
   /** Remove every memory belonging to a user (used on account deletion). */
   async deleteAllForUser(userId: string, session?: ClientSession): Promise<number> {
-    if (!isObjectId(userId)) return 0;
-    const result = await Summary.deleteMany({ userId: toObjectId(userId) }, session ? { session } : {});
+    if (!isOwnerId(userId)) return 0;
+    const result = await Summary.deleteMany({ userId: toUserQueryId(userId) }, session ? { session } : {});
     return result.deletedCount ?? 0;
   }
 
@@ -391,8 +395,8 @@ export class MemoryService {
     oldestMemory?: Date;
     newestMemory?: Date;
   }> {
-    if (!isObjectId(userId)) return { totalMemories: 0, conversationMemories: 0, subchatMemories: 0 };
-    const docs = await Summary.find({ userId: toObjectId(userId) }).select('kind createdAt').sort({ createdAt: 1 }).lean();
+    if (!isOwnerId(userId)) return { totalMemories: 0, conversationMemories: 0, subchatMemories: 0 };
+    const docs = await Summary.find({ userId: toUserQueryId(userId) }).select('kind createdAt').sort({ createdAt: 1 }).lean();
     return {
       totalMemories: docs.length,
       conversationMemories: docs.filter((d) => d.kind === 'conversation').length,

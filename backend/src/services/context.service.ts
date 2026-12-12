@@ -132,8 +132,8 @@ export class ContextService {
     let memories = 0;
     let pastMessages = 0;
 
-    // 1. Long-term memory
-    if (!scope.isGuest && scope.memoryOptIn) {
+    // 1. Long-term memory (registered users who allow it, and guests for their own session)
+    if (scope.memoryOptIn) {
       const hits = await memoryService.searchMemories(query, scope.userId, {
         topK: LIMITS.memoryHits,
         excludeConversationId: conversationId,

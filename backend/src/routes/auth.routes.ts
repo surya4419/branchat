@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { authController } from '../controllers/auth.controller';
 import { accountController } from '../controllers/account.controller';
-import { authLimiter } from '../middleware/rateLimiter';
+import { authLimiter, sessionLimiter } from '../middleware/rateLimiter';
 import { 
   authenticate, 
   validateGuestMode, 
@@ -35,7 +35,14 @@ router.post('/login', authLimiter, authController.login.bind(authController));
  * @desc Create guest token
  * @access Public (if guest mode enabled)
  */
-router.post('/guest', authController.createGuestToken.bind(authController));
+router.post('/guest', sessionLimiter, authController.createGuestToken.bind(authController));
+
+/**
+ * @route POST /api/auth/demo
+ * @desc Sign in to the shared demo account (sample chats, reset on every server start)
+ * @access Public (if DEMO_ENABLED)
+ */
+router.post('/demo', sessionLimiter, authController.demo.bind(authController));
 
 /**
  * @route GET /api/auth/me

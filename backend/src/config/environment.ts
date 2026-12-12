@@ -36,6 +36,18 @@ const envSchema = Joi.object({
 
   // Guest Mode
   ALLOW_GUEST: Joi.boolean().default(true),
+  // Guest sessions (and their chats, documents and memories) last this long, then are deleted.
+  GUEST_DATA_TTL_HOURS: Joi.number().integer().min(1).default(168),
+  // Per-user limits for guests and the shared demo account, to protect the Gemini quota.
+  GUEST_MESSAGES_PER_HOUR: Joi.number().integer().min(1).default(20),
+  GUEST_UPLOADS_PER_HOUR: Joi.number().integer().min(1).default(3),
+  // New guest or demo sessions one IP address may start per hour.
+  GUEST_SESSIONS_PER_HOUR: Joi.number().integer().min(1).default(10),
+
+  // Shared demo account, pre-filled with sample chats and reset on every server start
+  DEMO_ENABLED: Joi.boolean().default(true),
+  // example.com is reserved for examples, so it can never be a real person's address.
+  DEMO_EMAIL: Joi.string().email().default('demo@example.com'),
 
   // CORS
   CORS_ORIGIN: Joi.string().default('http://localhost:5173'),
@@ -94,6 +106,17 @@ export const config = {
   },
   guest: {
     allowed: envVars.ALLOW_GUEST as boolean,
+    dataTtlHours: envVars.GUEST_DATA_TTL_HOURS as number,
+  },
+  /** Limits for guests and the demo account. Read on every request, so tests can change them. */
+  restrictedLimits: {
+    messagesPerHour: envVars.GUEST_MESSAGES_PER_HOUR as number,
+    uploadsPerHour: envVars.GUEST_UPLOADS_PER_HOUR as number,
+    sessionsPerHour: envVars.GUEST_SESSIONS_PER_HOUR as number,
+  },
+  demo: {
+    enabled: envVars.DEMO_ENABLED as boolean,
+    email: envVars.DEMO_EMAIL as string,
   },
   logging: {
     level: envVars.LOG_LEVEL as string,

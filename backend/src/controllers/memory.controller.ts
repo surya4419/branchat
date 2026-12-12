@@ -25,10 +25,6 @@ export class MemoryController {
   async retrieveMemories(req: Request, res: Response): Promise<void> {
     try {
       const scope = await resolveScope(req);
-      if (scope.isGuest) {
-        fail(res, 403, 'GUEST_NOT_ALLOWED', 'Guest users do not have access to memory features');
-        return;
-      }
       if (!scope.memoryOptIn) {
         fail(res, 403, 'MEMORY_OPT_IN_REQUIRED', 'Memory opt-in is required to access memory features');
         return;
@@ -51,10 +47,6 @@ export class MemoryController {
   async listMemories(req: Request, res: Response): Promise<void> {
     try {
       const scope = await resolveScope(req);
-      if (scope.isGuest) {
-        fail(res, 403, 'GUEST_NOT_ALLOWED', 'Guest users do not have access to memory features');
-        return;
-      }
 
       const page = Math.max(1, parseInt(String(req.query.page)) || 1);
       const limit = Math.min(50, Math.max(1, parseInt(String(req.query.limit)) || 20));
@@ -74,10 +66,6 @@ export class MemoryController {
   async deleteMemory(req: Request, res: Response): Promise<void> {
     try {
       const scope = await resolveScope(req);
-      if (scope.isGuest) {
-        fail(res, 403, 'GUEST_NOT_ALLOWED', 'Guest users do not have access to memory features');
-        return;
-      }
       const deleted = await memoryService.deleteMemory(scope.userId, req.params.id);
       if (!deleted) {
         fail(res, 404, 'MEMORY_NOT_FOUND', 'Memory entry not found');
@@ -94,11 +82,11 @@ export class MemoryController {
   async getMemoryStatus(req: Request, res: Response): Promise<void> {
     try {
       const scope = await resolveScope(req);
-      const userStats = !scope.isGuest ? await memoryService.getUserMemoryStats(scope.userId) : null;
+      const userStats = await memoryService.getUserMemoryStats(scope.userId);
       ok(res, {
         service: {
           available: true,
-          userHasAccess: !scope.isGuest && scope.memoryOptIn,
+          userHasAccess: scope.memoryOptIn,
           isGuest: scope.isGuest,
           memoryOptIn: scope.memoryOptIn,
         },

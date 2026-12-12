@@ -5,6 +5,7 @@ import crypto from 'crypto';
 import { documentController } from '../controllers/document.controller';
 import { authenticate } from '../middleware/auth.middleware';
 import { fail } from '../utils/http';
+import { restrictedUploadLimiter } from '../middleware/rateLimiter';
 
 const router = Router();
 
@@ -43,7 +44,7 @@ const receiveFile: RequestHandler = (req, res, next) => {
 // Supports both registered users and guests
 router.use(authenticate);
 
-router.post('/upload', receiveFile, documentController.upload);
+router.post('/upload', restrictedUploadLimiter, receiveFile, documentController.upload);
 router.post('/search', documentController.search);
 router.get('/list', documentController.list);
 router.get('/:documentId', documentController.get);
